@@ -370,35 +370,36 @@ impl ApplicationHandler<AppEvent> for App {
             }
 
             WindowEvent::RedrawRequested => {
+                let filename = self
+                    .files
+                    .get(self.current_index)
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+
+                let status = if let Some(err) = &self.error_message {
+                    Some(err.as_str())
+                } else if self.files.is_empty() {
+                    Some("Drop an image here or open a file with Peek")
+                } else {
+                    None
+                };
+
+                let hud_visible =
+                    self.last_activity.elapsed() < Duration::from_secs(HUD_AUTO_HIDE_SECS);
+                let gpu_img = self.cache.current.as_ref().map(|e| &e.gpu_image);
+
+                let hud_info = HudInfo {
+                    filename,
+                    resolution: gpu_img.map(|g| (g.width, g.height)),
+                    zoom_percent: self.viewport.zoom * 100.0,
+                    index: self.current_index,
+                    total: self.files.len(),
+                    status_message: status,
+                    visible: hud_visible,
+                };
+
                 if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
-                    let gpu_img = self.cache.current.as_ref().map(|e| &e.gpu_image);
-                    let filename = self
-                        .current_path()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-
-                    let status = if let Some(err) = &self.error_message {
-                        Some(err.as_str())
-                    } else if self.files.is_empty() {
-                        Some("Drop an image here or open a file with Peek")
-                    } else {
-                        None
-                    };
-
-                    let hud_visible =
-                        self.last_activity.elapsed() < Duration::from_secs(HUD_AUTO_HIDE_SECS);
-
-                    let hud_info = HudInfo {
-                        filename,
-                        resolution: gpu_img.map(|g| (g.width, g.height)),
-                        zoom_percent: self.viewport.zoom * 100.0,
-                        index: self.current_index,
-                        total: self.files.len(),
-                        status_message: status,
-                        visible: hud_visible,
-                    };
-
                     renderer.render(window, &self.viewport, gpu_img, &hud_info);
                 }
             }

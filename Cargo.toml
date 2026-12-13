@@ -20,7 +20,6 @@ resvg = "0.45"
 psd = "0.3"
 kamadak-exif = "0.6"
 
-crossbeam-channel = "0.5"
 rayon = "1.10"
 natord = "1.0"
 
