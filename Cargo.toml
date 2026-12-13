@@ -1,0 +1,39 @@
+[package]
+name = "peek"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-fast, lightweight native Windows 11 image viewer"
+
+[dependencies]
+winit = "0.30"
+wgpu = "24"
+egui = "0.31.1"
+egui-wgpu = "0.31.1"
+egui-winit = "0.31.1"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+
+image = { version = "0.25.10", default-features = false, features = [
+    "png", "jpeg", "webp", "bmp", "gif", "tiff", "tga", "ico", "exr", "hdr", "rayon"
+] }
+resvg = "0.45"
+psd = "0.3"
+kamadak-exif = "0.6"
+
+crossbeam-channel = "0.5"
+rayon = "1.10"
+natord = "1.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
