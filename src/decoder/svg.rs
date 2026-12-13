@@ -18,7 +18,6 @@ pub fn decode_svg(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let mut pixmap = Pixmap::new(width, height).ok_or("Failed to allocate SVG pixmap")?;
     resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
 
-    // tiny-skia produces premultiplied RGBA; un-premultiply for standard alpha blending
     let mut rgba = pixmap.take();
     for px in rgba.chunks_exact_mut(4) {
         let a = px[3] as f32 / 255.0;

@@ -8,15 +8,14 @@
 - [x] EXIF orientation auto-rotation
 - [x] Natural filename sorting (`img2` before `img10`)
 - [x] Cursor-centered zoom, pan clamping, Fit ↔ 100% toggle
-- [x] Auto-hiding dark HUD overlay & Windows 11 dark title bar
+- [x] Auto-hiding dark HUD overlay with action buttons & Windows 11 dark title bar
+- [x] Rotate 90° Left/Right with automatic save
+- [x] Copy image to clipboard (`Ctrl+C`)
+- [x] Right-click context menu with Windows **Open with…**
+- [x] Delete to Windows Recycle Bin (`Del`)
 - [x] CLI file association & drag-and-drop support
 
 ## v1.1 — Polish & Animation
 - [ ] Animated GIF & animated WebP frame playback
-- [ ] Copy image to Windows clipboard (`Ctrl+C`)
-- [ ] Delete current image to Windows Recycle Bin (`Del`)
-
-## v1.2 — Power Features
-- [ ] Optional lossless rotation (`Ctrl+R` / `Ctrl+L`)
 - [ ] Checkerboard toggle for transparent PNG/SVG/PSD
 - [ ] Fullscreen mode (`F11`)

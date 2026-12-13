@@ -1,5 +1,5 @@
 mod psd_decode;
-mod raster;
+pub mod raster;
 mod svg;
 
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ pub struct DecodedImage {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
-    pub rgba8: Vec<u8>,
+    pub rgba8: Arc<Vec<u8>>,
     pub generation: u64,
 }
 
@@ -53,7 +53,6 @@ impl DecoderPool {
         let proxy = self.proxy.clone();
 
         rayon::spawn(move || {
-            // Skip stale jobs before touching disk
             if !is_prefetch && active_gen.load(Ordering::Acquire) > generation + 2 {
                 return;
             }
@@ -64,7 +63,7 @@ impl DecoderPool {
                         path,
                         width,
                         height,
-                        rgba8,
+                        rgba8: Arc::new(rgba8),
                         generation,
                     }));
                 }

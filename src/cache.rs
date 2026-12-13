@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::decoder::DecodedImage;
 use crate::renderer::GpuImage;
 
 pub struct CacheEntry {
     pub path: PathBuf,
+    pub rgba8: Arc<Vec<u8>>,
     pub gpu_image: GpuImage,
 }
 
@@ -36,13 +38,11 @@ impl ThreeSlotCache {
             || self.next.as_ref().is_some_and(|e| e.path == path)
     }
 
-    /// Shifts slots right when moving to the next image.
     pub fn step_forward(&mut self) {
         self.prev = self.current.take();
         self.current = self.next.take();
     }
 
-    /// Shifts slots left when moving to the previous image.
     pub fn step_backward(&mut self) {
         self.next = self.current.take();
         self.current = self.prev.take();
@@ -58,6 +58,7 @@ impl ThreeSlotCache {
     ) {
         let entry = CacheEntry {
             path: decoded.path,
+            rgba8: decoded.rgba8,
             gpu_image,
         };
 

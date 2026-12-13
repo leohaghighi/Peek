@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -5,23 +6,26 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::cache::ThreeSlotCache;
+use crate::decoder::raster::{rotate_rgba8, save_rotated_image};
 use crate::decoder::{DecodeError, DecodedImage, DecoderPool};
 use crate::directory::{scan_directory, DirectoryListing};
-use crate::platform::apply_dark_titlebar;
-use crate::renderer::{HudInfo, Renderer};
-use crate::viewport::Viewport;
+use crate::platform::{apply_dark_titlebar, open_with_dialog};
+use crate::renderer::{HudAction, HudInfo, Renderer};
+use crate::viewport::{Viewport, ZoomMode};
 
-const HUD_AUTO_HIDE_SECS: u64 = 2;
+const HUD_AUTO_HIDE_SECS: u64 = 3;
+const TOAST_DURATION_SECS: u64 = 2;
 
 #[derive(Debug)]
 pub enum AppEvent {
     ImageDecoded(DecodedImage),
     DecodeFailed(DecodeError),
     DirectoryScanned(DirectoryListing),
+    Toast(String),
 }
 
 pub struct App {
@@ -37,12 +41,15 @@ pub struct App {
     current_index: usize,
     active_generation: u64,
     error_message: Option<String>,
+    toast: Option<(String, Instant)>,
 
     cursor_pos: [f32; 2],
+    modifiers: ModifiersState,
     dragging: bool,
     last_drag_pos: [f32; 2],
     last_click_time: Instant,
     last_activity: Instant,
+    context_menu_pos: Option<[f32; 2]>,
 }
 
 impl App {
@@ -60,11 +67,21 @@ impl App {
             current_index: 0,
             active_generation: 0,
             error_message: None,
+            toast: None,
             cursor_pos: [0.0, 0.0],
+            modifiers: ModifiersState::empty(),
             dragging: false,
             last_drag_pos: [0.0, 0.0],
             last_click_time: Instant::now() - Duration::from_secs(5),
             last_activity: Instant::now(),
+            context_menu_pos: None,
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -73,6 +90,7 @@ impl App {
         self.files = vec![path.clone()];
         self.current_index = 0;
         self.error_message = None;
+        self.context_menu_pos = None;
 
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
@@ -84,7 +102,6 @@ impl App {
             window.request_redraw();
         }
 
-        // Scan parent folder asynchronously so cold start never stalls
         let proxy = self.proxy.clone();
         rayon::spawn(move || {
             if let Some(listing) = scan_directory(&path) {
@@ -122,6 +139,7 @@ impl App {
             return;
         }
         self.error_message = None;
+        self.context_menu_pos = None;
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
 
@@ -169,6 +187,167 @@ impl App {
                 self.decoder
                     .request_decode(prev.to_path_buf(), generation, true);
             }
+        }
+    }
+
+    fn rotate_current(&mut self, cw: bool) {
+        let Some(entry) = self.cache.current.take() else {
+            return;
+        };
+        let Some(renderer) = &self.renderer else {
+            self.cache.current = Some(entry);
+            return;
+        };
+
+        let (new_w, new_h, new_rgba) = rotate_rgba8(
+            entry.gpu_image.width,
+            entry.gpu_image.height,
+            &entry.rgba8,
+            cw,
+        );
+        let new_rgba = Arc::new(new_rgba);
+        let new_gpu = renderer.upload_rgba8(new_w, new_h, &new_rgba);
+        self.viewport.set_image_size(new_w, new_h);
+
+        let save_path = entry.path.clone();
+        let save_pixels = Arc::clone(&new_rgba);
+        let proxy = self.proxy.clone();
+
+        self.cache.current = Some(crate::cache::CacheEntry {
+            path: entry.path,
+            rgba8: new_rgba,
+            gpu_image: new_gpu,
+        });
+
+        rayon::spawn(move || {
+            let msg = match save_rotated_image(&save_path, new_w, new_h, &save_pixels) {
+                Ok(()) => "Rotated & saved".to_string(),
+                Err(e) => e,
+            };
+            let _ = proxy.send_event(AppEvent::Toast(msg));
+        });
+
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn copy_current_to_clipboard(&mut self) {
+        let Some(entry) = &self.cache.current else {
+            return;
+        };
+        let w = entry.gpu_image.width as usize;
+        let h = entry.gpu_image.height as usize;
+        let rgba = Arc::clone(&entry.rgba8);
+        let proxy = self.proxy.clone();
+
+        rayon::spawn(move || {
+            let result = arboard::Clipboard::new().and_then(|mut cb| {
+                cb.set_image(arboard::ImageData {
+                    width: w,
+                    height: h,
+                    bytes: Cow::Borrowed(&rgba),
+                })
+            });
+            let msg = match result {
+                Ok(()) => "Copied to clipboard".to_string(),
+                Err(e) => format!("Clipboard error: {e}"),
+            };
+            let _ = proxy.send_event(AppEvent::Toast(msg));
+        });
+    }
+
+    fn delete_current_to_recycle_bin(&mut self) {
+        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        self.context_menu_pos = None;
+
+        if let Err(e) = trash::delete(&path) {
+            self.show_toast(format!("Delete failed: {e}"));
+            return;
+        }
+
+        self.files.remove(self.current_index);
+        self.cache.current = None;
+
+        if self.files.is_empty() {
+            self.cache.clear();
+            self.current_index = 0;
+            if let Some(window) = &self.window {
+                window.set_title("Peek");
+                window.request_redraw();
+            }
+            self.show_toast("Moved to Recycle Bin");
+            return;
+        }
+
+        if self.current_index >= self.files.len() {
+            self.current_index = self.files.len() - 1;
+        }
+
+        let generation = self.decoder.next_generation();
+        self.active_generation = generation;
+
+        if let Some(curr) = self.current_path().map(Path::to_path_buf) {
+            if self.cache.next.as_ref().is_some_and(|e| e.path == curr) {
+                self.cache.current = self.cache.next.take();
+            } else if self.cache.prev.as_ref().is_some_and(|e| e.path == curr) {
+                self.cache.current = self.cache.prev.take();
+            }
+
+            if let Some(entry) = &self.cache.current {
+                self.viewport
+                    .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
+            } else {
+                self.decoder.request_decode(curr.clone(), generation, false);
+            }
+
+            if let Some(window) = &self.window {
+                let name = curr.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
+                window.set_title(&format!("{name} — Peek"));
+            }
+        }
+
+        self.prefetch_neighbors(generation);
+        self.show_toast("Moved to Recycle Bin");
+    }
+
+    fn open_with_current(&mut self) {
+        self.context_menu_pos = None;
+        if let Some(path) = self.current_path() {
+            open_with_dialog(path);
+        }
+    }
+
+    fn handle_hud_action(&mut self, action: HudAction) {
+        match action {
+            HudAction::Prev => self.step(false),
+            HudAction::Next => self.step(true),
+            HudAction::RotateLeft => {
+                self.context_menu_pos = None;
+                self.rotate_current(false);
+            }
+            HudAction::RotateRight => {
+                self.context_menu_pos = None;
+                self.rotate_current(true);
+            }
+            HudAction::ToggleFit => {
+                self.context_menu_pos = None;
+                self.viewport.toggle_fit_or_actual();
+            }
+            HudAction::Copy => {
+                self.context_menu_pos = None;
+                self.copy_current_to_clipboard();
+            }
+            HudAction::Delete => self.delete_current_to_recycle_bin(),
+            HudAction::OpenWith => self.open_with_current(),
+            HudAction::CloseContextMenu => {
+                self.context_menu_pos = None;
+            }
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -258,18 +437,27 @@ impl ApplicationHandler<AppEvent> for App {
                     w.request_redraw();
                 }
             }
+            AppEvent::Toast(msg) => {
+                self.show_toast(msg);
+            }
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let mut consumed_by_egui = false;
         if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
-            if renderer.handle_window_event(window, &event) {
+            consumed_by_egui = renderer.handle_window_event(window, &event);
+            if consumed_by_egui {
                 window.request_redraw();
             }
         }
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
+            }
 
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -288,7 +476,7 @@ impl ApplicationHandler<AppEvent> for App {
 
             WindowEvent::CursorMoved { position, .. } => {
                 let new_pos = [position.x as f32, position.y as f32];
-                if self.dragging {
+                if self.dragging && !consumed_by_egui {
                     let delta = [
                         new_pos[0] - self.last_drag_pos[0],
                         new_pos[1] - self.last_drag_pos[1],
@@ -305,17 +493,35 @@ impl ApplicationHandler<AppEvent> for App {
 
             WindowEvent::MouseInput { state, button, .. } => {
                 self.touch_hud();
+                if consumed_by_egui && button != MouseButton::Right {
+                    return;
+                }
+
                 match (button, state) {
-                    (MouseButton::Left, ElementState::Pressed) => {
-                        let now = Instant::now();
-                        if now.duration_since(self.last_click_time) <= Duration::from_millis(320) {
-                            self.viewport.toggle_fit_or_actual();
+                    (MouseButton::Right, ElementState::Pressed) => {
+                        if let Some(w) = &self.window {
+                            let scale = w.scale_factor() as f32;
+                            self.context_menu_pos =
+                                Some([self.cursor_pos[0] / scale, self.cursor_pos[1] / scale]);
                             self.dragging = false;
-                        } else {
-                            self.dragging = true;
-                            self.last_drag_pos = self.cursor_pos;
                         }
-                        self.last_click_time = now;
+                    }
+                    (MouseButton::Left, ElementState::Pressed) => {
+                        if self.context_menu_pos.is_some() {
+                            self.context_menu_pos = None;
+                        } else {
+                            let now = Instant::now();
+                            if now.duration_since(self.last_click_time)
+                                <= Duration::from_millis(320)
+                            {
+                                self.viewport.toggle_fit_or_actual();
+                                self.dragging = false;
+                            } else {
+                                self.dragging = true;
+                                self.last_drag_pos = self.cursor_pos;
+                            }
+                            self.last_click_time = now;
+                        }
                     }
                     (MouseButton::Left, ElementState::Released) => {
                         self.dragging = false;
@@ -332,6 +538,9 @@ impl ApplicationHandler<AppEvent> for App {
 
             WindowEvent::MouseWheel { delta, .. } => {
                 self.touch_hud();
+                if consumed_by_egui {
+                    return;
+                }
                 let scroll_y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 40.0,
@@ -348,10 +557,24 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.touch_hud();
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    let ctrl = self.modifiers.control_key();
                     match code {
-                        KeyCode::Escape => event_loop.exit(),
+                        KeyCode::Escape => {
+                            if self.context_menu_pos.is_some() {
+                                self.context_menu_pos = None;
+                                if let Some(w) = &self.window {
+                                    w.request_redraw();
+                                }
+                            } else {
+                                event_loop.exit();
+                            }
+                        }
                         KeyCode::ArrowRight => self.step(true),
                         KeyCode::ArrowLeft => self.step(false),
+                        KeyCode::Delete => self.delete_current_to_recycle_bin(),
+                        KeyCode::KeyC if ctrl => self.copy_current_to_clipboard(),
+                        KeyCode::KeyR if ctrl => self.rotate_current(true),
+                        KeyCode::KeyL if ctrl => self.rotate_current(false),
                         KeyCode::Digit0 | KeyCode::Numpad0 => {
                             self.viewport.fit_to_window();
                             if let Some(w) = &self.window {
@@ -385,6 +608,14 @@ impl ApplicationHandler<AppEvent> for App {
                     None
                 };
 
+                let toast_message = self.toast.as_ref().and_then(|(msg, ts)| {
+                    if ts.elapsed() < Duration::from_secs(TOAST_DURATION_SECS) {
+                        Some(msg.as_str())
+                    } else {
+                        None
+                    }
+                });
+
                 let hud_visible =
                     self.last_activity.elapsed() < Duration::from_secs(HUD_AUTO_HIDE_SECS);
                 let gpu_img = self.cache.current.as_ref().map(|e| &e.gpu_image);
@@ -393,14 +624,23 @@ impl ApplicationHandler<AppEvent> for App {
                     filename,
                     resolution: gpu_img.map(|g| (g.width, g.height)),
                     zoom_percent: self.viewport.zoom * 100.0,
+                    is_actual_pixels: self.viewport.mode == ZoomMode::ActualPixels,
                     index: self.current_index,
                     total: self.files.len(),
                     status_message: status,
+                    toast_message,
                     visible: hud_visible,
+                    context_menu_pos: self.context_menu_pos,
                 };
 
-                if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
-                    renderer.render(window, &self.viewport, gpu_img, &hud_info);
+                let action = if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
+                    renderer.render(window, &self.viewport, gpu_img, &hud_info)
+                } else {
+                    None
+                };
+
+                if let Some(act) = action {
+                    self.handle_hud_action(act);
                 }
             }
 

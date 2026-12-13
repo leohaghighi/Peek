@@ -63,7 +63,6 @@ impl Viewport {
         }
     }
 
-    /// Smoothly zooms around `cursor_pos` (in physical pixels from top-left).
     pub fn zoom_at_cursor(&mut self, factor: f32, cursor_pos: [f32; 2]) {
         let old_zoom = self.zoom;
         let new_zoom = (old_zoom * factor).clamp(0.02, 32.0);

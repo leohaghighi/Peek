@@ -3,7 +3,8 @@ use std::io::BufReader;
 use std::path::Path;
 
 use exif::{In, Reader, Tag};
-use image::{DynamicImage, ImageReader};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageReader, RgbaImage};
 
 pub fn decode_raster(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let orientation = read_exif_orientation(path).unwrap_or(1);
@@ -40,6 +41,66 @@ pub fn decode_raster(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, rgba8))
 }
 
+/// Rotates an RGBA8 buffer 90 degrees clockwise (cw = true) or counter-clockwise (cw = false).
+pub fn rotate_rgba8(width: u32, height: u32, rgba8: &[u8], cw: bool) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; w * h * 4];
+
+    if cw {
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4;
+                let dst_x = h - 1 - y;
+                let dst_y = x;
+                let dst = (dst_y * h + dst_x) * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba8[src..src + 4]);
+            }
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4;
+                let dst_x = y;
+                let dst_y = w - 1 - x;
+                let dst = (dst_y * h + dst_x) * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba8[src..src + 4]);
+            }
+        }
+    }
+
+    (height, width, out)
+}
+
+/// Saves an RGBA8 buffer back to disk in its original format when writable.
+pub fn save_rotated_image(path: &Path, width: u32, height: u32, rgba8: &[u8]) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let Some(buf) = RgbaImage::from_raw(width, height, rgba8.to_vec()) else {
+        return Err("Invalid image buffer".to_string());
+    };
+
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let rgb = DynamicImage::ImageRgba8(buf).to_rgb8();
+            let mut file = File::create(path).map_err(|e| format!("Save failed: {e}"))?;
+            let encoder = JpegEncoder::new_with_quality(&mut file, 95);
+            rgb.write_with_encoder(encoder)
+                .map_err(|e| format!("JPEG encode failed: {e}"))?;
+            Ok(())
+        }
+        "png" | "bmp" | "tga" | "ico" | "webp" | "tif" | "tiff" => {
+            buf.save(path).map_err(|e| format!("Save failed: {e}"))?;
+            Ok(())
+        }
+        _ => Err("Read-only format (rotated in view only)".to_string()),
+    }
+}
+
 fn read_exif_orientation(path: &Path) -> Option<u32> {
     let file = File::open(path).ok()?;
     let mut buf_reader = BufReader::new(file);
@@ -61,7 +122,6 @@ fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     }
 }
 
-/// ACES filmic tonemap + sRGB gamma for HDR / EXR images.
 #[inline]
 fn aces_tonemap_channel(x: f32) -> u8 {
     let x = x.max(0.0);

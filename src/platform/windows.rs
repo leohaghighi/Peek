@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::path::Path;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -26,4 +27,12 @@ pub fn apply_dark_titlebar(window: &Window) {
 /// Windows-style natural filename comparison ("img2" before "img10").
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     natord::compare_ignore_case(a, b)
+}
+
+/// Opens the native Windows "Open with" dialog for the given file.
+pub fn open_with_dialog(path: &Path) {
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(path)
+        .spawn();
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use winit::window::Window;
 
 use crate::viewport::Viewport;
-pub use hud::{draw_hud, HudInfo};
+pub use hud::{draw_hud, HudAction, HudInfo};
 pub use image_pass::{GpuImage, ImagePass};
 
 pub struct Renderer {
@@ -128,12 +128,13 @@ impl Renderer {
         viewport: &Viewport,
         gpu_image: Option<&GpuImage>,
         hud_info: &HudInfo<'_>,
-    ) {
+    ) -> Option<HudAction> {
         self.image_pass.update_uniform(&self.queue, viewport);
 
+        let mut hud_action = None;
         let raw_input = self.egui_state.take_egui_input(window);
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            draw_hud(ctx, hud_info);
+            hud_action = draw_hud(ctx, hud_info);
         });
         self.egui_state
             .handle_platform_output(window, full_output.platform_output);
@@ -151,9 +152,9 @@ impl Renderer {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                return hud_action;
             }
-            Err(_) => return,
+            Err(_) => return hud_action,
         };
 
         let view = frame
@@ -215,5 +216,7 @@ impl Renderer {
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
+
+        hud_action
     }
 }

@@ -22,6 +22,8 @@ kamadak-exif = "0.6"
 
 rayon = "1.10"
 natord = "1.0"
+arboard = "3.4"
+trash = "5.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
