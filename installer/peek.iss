@@ -2,7 +2,7 @@
 [Setup]
 AppId={{8E3F2A1B-4C5D-4E6F-9A0B-1C2D3E4F5A6B}
 AppName=Peek
-AppVersion=1.2.0
+AppVersion=1.0.3
 AppPublisher=leohaghighi
 DefaultDirName={localappdata}\Programs\Peek
 DefaultGroupName=Peek

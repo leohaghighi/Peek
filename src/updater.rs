@@ -171,6 +171,19 @@ pub fn download_ffmpeg_async(proxy: EventLoopProxy<AppEvent>) {
     });
 }
 
+fn parse_semver(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches('v').split('-').next().unwrap_or("");
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    parse_semver(latest) > parse_semver(current)
+}
+
 pub fn check_github_updates_async(proxy: EventLoopProxy<AppEvent>, silent_if_latest: bool) {
     std::thread::spawn(move || {
         if !silent_if_latest {
@@ -203,7 +216,7 @@ pub fn check_github_updates_async(proxy: EventLoopProxy<AppEvent>, silent_if_lat
         let latest = tag.trim_start_matches('v');
         let current = env!("CARGO_PKG_VERSION");
 
-        if latest.is_empty() || latest == current {
+        if latest.is_empty() || !is_newer_version(latest, current) {
             if !silent_if_latest {
                 let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
                     "You are on the latest version (v{current})"

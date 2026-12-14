@@ -1,6 +1,6 @@
 [package]
 name = "peek"
-version = "1.2.0"
+version = "1.0.3"
 edition = "2021"
 description = "Ultra-fast, lightweight native Windows 11 image and video viewer"
 
