@@ -17,11 +17,12 @@ A lightweight, GPU-accelerated image viewer written in pure Rust (`winit` + `wgp
 | **Right-Click** | Context menu (**Open with…**, Copy, Rotate, Fit/100%, Delete) |
 | **Double-Click / Middle-Click / `0` / `1`** | Toggle Fit-to-Window ↔ 100% (1:1 pixel) |
 | **Left / Right Arrow** | Previous / Next image (natural Windows sort) |
+| **`Tab` (or `▲ Strip` button)** | Expand / collapse folder thumbnail carousel |
 | **`Ctrl+L` / `Ctrl+R` (or HUD buttons)** | Rotate 90° left/right & auto-save to disk |
 | **`Ctrl+C`** | Copy image to clipboard |
 | **`Delete`** | Move image to Windows Recycle Bin |
 | **Drag & Drop** | Open any image dropped onto the window |
-| **`Esc`** | Close context menu or exit application |
+| **`Esc`** | Close menu / strip or exit application |
 
 ---
 

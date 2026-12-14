@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::cache::ThreeSlotCache;
 use crate::decoder::raster::{rotate_rgba8, save_rotated_image};
-use crate::decoder::{DecodeError, DecodedImage, DecoderPool};
+use crate::decoder::{DecodeError, DecodedImage, DecoderPool, ThumbnailData};
 use crate::directory::{scan_directory, DirectoryListing};
 use crate::platform::{apply_dark_titlebar, open_with_dialog};
 use crate::renderer::{HudAction, HudInfo, Renderer};
@@ -23,6 +24,7 @@ const TOAST_DURATION_SECS: u64 = 2;
 #[derive(Debug)]
 pub enum AppEvent {
     ImageDecoded(DecodedImage),
+    ThumbnailDecoded(ThumbnailData),
     DecodeFailed(DecodeError),
     DirectoryScanned(DirectoryListing),
     Toast(String),
@@ -42,6 +44,10 @@ pub struct App {
     active_generation: u64,
     error_message: Option<String>,
     toast: Option<(String, Instant)>,
+
+    thumbnails: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: HashSet<PathBuf>,
+    carousel_open: bool,
 
     cursor_pos: [f32; 2],
     modifiers: ModifiersState,
@@ -68,6 +74,9 @@ impl App {
             active_generation: 0,
             error_message: None,
             toast: None,
+            thumbnails: HashMap::new(),
+            thumb_requested: HashSet::new(),
+            carousel_open: false,
             cursor_pos: [0.0, 0.0],
             modifiers: ModifiersState::empty(),
             dragging: false,
@@ -87,6 +96,8 @@ impl App {
 
     fn open_path(&mut self, path: PathBuf) {
         self.cache.clear();
+        self.thumbnails.clear();
+        self.thumb_requested.clear();
         self.files = vec![path.clone()];
         self.current_index = 0;
         self.error_message = None;
@@ -134,6 +145,31 @@ impl App {
         self.files.get(idx).map(PathBuf::as_path)
     }
 
+    fn jump_to(&mut self, target_index: usize) {
+        if target_index >= self.files.len() || target_index == self.current_index {
+            return;
+        }
+        self.error_message = None;
+        self.context_menu_pos = None;
+        self.current_index = target_index;
+        self.cache.clear();
+
+        let generation = self.decoder.next_generation();
+        self.active_generation = generation;
+        if let Some(curr) = self.current_path().map(Path::to_path_buf) {
+            self.decoder.request_decode(curr.clone(), generation, false);
+            if let Some(window) = &self.window {
+                let name = curr.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
+                window.set_title(&format!("{name} — Peek"));
+                window.request_redraw();
+            }
+        }
+        self.prefetch_neighbors(generation);
+        if self.carousel_open {
+            self.request_carousel_thumbnails();
+        }
+    }
+
     fn step(&mut self, forward: bool) {
         if self.files.len() <= 1 {
             return;
@@ -163,6 +199,9 @@ impl App {
         }
 
         self.prefetch_neighbors(generation);
+        if self.carousel_open {
+            self.request_carousel_thumbnails();
+        }
 
         if let Some(window) = &self.window {
             let name = self
@@ -190,6 +229,19 @@ impl App {
         }
     }
 
+    fn request_carousel_thumbnails(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let start = self.current_index.saturating_sub(15);
+        let end = (self.current_index + 15).min(self.files.len() - 1);
+        for path in &self.files[start..=end] {
+            if !self.thumbnails.contains_key(path) && self.thumb_requested.insert(path.clone()) {
+                self.decoder.request_thumbnail(path.clone());
+            }
+        }
+    }
+
     fn rotate_current(&mut self, cw: bool) {
         let Some(entry) = self.cache.current.take() else {
             return;
@@ -209,6 +261,10 @@ impl App {
         let new_gpu = renderer.upload_rgba8(new_w, new_h, &new_rgba);
         self.viewport.set_image_size(new_w, new_h);
 
+        // Refresh thumbnail in carousel if present
+        self.thumbnails.remove(&entry.path);
+        self.thumb_requested.remove(&entry.path);
+
         let save_path = entry.path.clone();
         let save_pixels = Arc::clone(&new_rgba);
         let proxy = self.proxy.clone();
@@ -226,6 +282,10 @@ impl App {
             };
             let _ = proxy.send_event(AppEvent::Toast(msg));
         });
+
+        if self.carousel_open {
+            self.request_carousel_thumbnails();
+        }
 
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -269,6 +329,8 @@ impl App {
         }
 
         self.files.remove(self.current_index);
+        self.thumbnails.remove(&path);
+        self.thumb_requested.remove(&path);
         self.cache.current = None;
 
         if self.files.is_empty() {
@@ -310,6 +372,9 @@ impl App {
         }
 
         self.prefetch_neighbors(generation);
+        if self.carousel_open {
+            self.request_carousel_thumbnails();
+        }
         self.show_toast("Moved to Recycle Bin");
     }
 
@@ -320,10 +385,19 @@ impl App {
         }
     }
 
+    fn toggle_carousel(&mut self) {
+        self.carousel_open = !self.carousel_open;
+        if self.carousel_open {
+            self.request_carousel_thumbnails();
+        }
+    }
+
     fn handle_hud_action(&mut self, action: HudAction) {
         match action {
             HudAction::Prev => self.step(false),
             HudAction::Next => self.step(true),
+            HudAction::SelectIndex(idx) => self.jump_to(idx),
+            HudAction::ToggleCarousel => self.toggle_carousel(),
             HudAction::RotateLeft => {
                 self.context_menu_pos = None;
                 self.rotate_current(false);
@@ -342,9 +416,6 @@ impl App {
             }
             HudAction::Delete => self.delete_current_to_recycle_bin(),
             HudAction::OpenWith => self.open_with_current(),
-            HudAction::CloseContextMenu => {
-                self.context_menu_pos = None;
-            }
         }
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -421,6 +492,25 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            AppEvent::ThumbnailDecoded(thumb) => {
+                if let Some(renderer) = &self.renderer {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [thumb.width as usize, thumb.height as usize],
+                        &thumb.rgba8,
+                    );
+                    let handle = renderer.egui_ctx.load_texture(
+                        thumb.path.to_string_lossy(),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumbnails.insert(thumb.path, handle);
+                    if self.carousel_open {
+                        if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+            }
             AppEvent::DecodeFailed(err) => {
                 if self.current_path() == Some(err.path.as_path()) {
                     self.error_message = Some(format!("Cannot open image: {}", err.message));
@@ -433,6 +523,9 @@ impl ApplicationHandler<AppEvent> for App {
                 self.files = listing.files;
                 self.current_index = listing.current_index;
                 self.prefetch_neighbors(self.active_generation);
+                if self.carousel_open {
+                    self.request_carousel_thumbnails();
+                }
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -562,11 +655,19 @@ impl ApplicationHandler<AppEvent> for App {
                         KeyCode::Escape => {
                             if self.context_menu_pos.is_some() {
                                 self.context_menu_pos = None;
-                                if let Some(w) = &self.window {
-                                    w.request_redraw();
-                                }
+                            } else if self.carousel_open {
+                                self.carousel_open = false;
                             } else {
                                 event_loop.exit();
+                            }
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                        KeyCode::Tab => {
+                            self.toggle_carousel();
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
                             }
                         }
                         KeyCode::ArrowRight => self.step(true),
@@ -626,7 +727,9 @@ impl ApplicationHandler<AppEvent> for App {
                     zoom_percent: self.viewport.zoom * 100.0,
                     is_actual_pixels: self.viewport.mode == ZoomMode::ActualPixels,
                     index: self.current_index,
-                    total: self.files.len(),
+                    files: &self.files,
+                    thumbnails: &self.thumbnails,
+                    carousel_open: self.carousel_open,
                     status_message: status,
                     toast_message,
                     visible: hud_visible,

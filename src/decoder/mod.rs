@@ -19,6 +19,14 @@ pub struct DecodedImage {
 }
 
 #[derive(Debug, Clone)]
+pub struct ThumbnailData {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DecodeError {
     pub path: PathBuf,
     pub message: String,
@@ -77,6 +85,22 @@ impl DecoderPool {
             }
         });
     }
+
+    /// Decodes a compact thumbnail (max 140x96) off-thread for the expandable carousel.
+    pub fn request_thumbnail(&self, path: PathBuf) {
+        let proxy = self.proxy.clone();
+        rayon::spawn(move || {
+            if let Ok((w, h, rgba)) = decode_file(&path) {
+                let (tw, th, thumb_rgba) = downscale_rgba8(w, h, &rgba, 140, 96);
+                let _ = proxy.send_event(AppEvent::ThumbnailDecoded(ThumbnailData {
+                    path,
+                    width: tw,
+                    height: th,
+                    rgba8: thumb_rgba,
+                }));
+            }
+        });
+    }
 }
 
 fn decode_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
@@ -91,4 +115,25 @@ fn decode_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         "psd" => psd_decode::decode_psd(path),
         _ => raster::decode_raster(path),
     }
+}
+
+fn downscale_rgba8(
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    if width <= max_w && height <= max_h {
+        return (width, height, rgba8.to_vec());
+    }
+    let scale = (max_w as f32 / width as f32).min(max_h as f32 / height as f32);
+    let new_w = ((width as f32 * scale).round() as u32).max(1);
+    let new_h = ((height as f32 * scale).round() as u32).max(1);
+
+    let Some(img) = image::RgbaImage::from_raw(width, height, rgba8.to_vec()) else {
+        return (width, height, rgba8.to_vec());
+    };
+    let resized = image::imageops::thumbnail(&img, new_w, new_h);
+    (new_w, new_h, resized.into_raw())
 }

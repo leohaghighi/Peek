@@ -1,16 +1,23 @@
-use egui::{Align2, Button, Color32, CornerRadius, Margin, Pos2, RichText, Stroke};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use egui::{
+    Align2, Button, Color32, CornerRadius, Image, Margin, Pos2, RichText, ScrollArea, Sense,
+    Stroke, Vec2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudAction {
     Prev,
     Next,
+    SelectIndex(usize),
+    ToggleCarousel,
     RotateLeft,
     RotateRight,
     ToggleFit,
     Copy,
     Delete,
     OpenWith,
-    CloseContextMenu,
 }
 
 pub struct HudInfo<'a> {
@@ -19,7 +26,9 @@ pub struct HudInfo<'a> {
     pub zoom_percent: f32,
     pub is_actual_pixels: bool,
     pub index: usize,
-    pub total: usize,
+    pub files: &'a [PathBuf],
+    pub thumbnails: &'a HashMap<PathBuf, egui::TextureHandle>,
+    pub carousel_open: bool,
     pub status_message: Option<&'a str>,
     pub toast_message: Option<&'a str>,
     pub visible: bool,
@@ -60,16 +69,17 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
 
     // Right-click context menu
     if let Some(pos) = info.context_menu_pos {
-        let menu_resp = egui::Area::new(egui::Id::new("context_menu"))
+        egui::Area::new(egui::Id::new("context_menu"))
             .fixed_pos(Pos2::new(pos[0], pos[1]))
+            .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(28, 28, 30, 248))
-                    .stroke(Stroke::new(1.0, Color32::from_gray(65)))
+                    .stroke(Stroke::new(1.0, Color32::from_gray(70)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
-                        ui.set_min_width(210.0);
+                        ui.set_min_width(215.0);
                         ui.vertical(|ui| {
                             if menu_button(ui, "Open with...").clicked() {
                                 action = Some(HudAction::OpenWith);
@@ -99,16 +109,81 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
                         });
                     });
             });
-
-        if action.is_none() && ctx.input(|i| i.pointer.any_pressed()) {
-            let hovered = menu_resp.response.hovered();
-            if !hovered {
-                action = Some(HudAction::CloseContextMenu);
-            }
-        }
     }
 
-    if !info.visible || info.filename.is_empty() {
+    // Expandable thumbnail carousel
+    if info.carousel_open && !info.files.is_empty() {
+        let max_strip_w = (ctx.screen_rect().width() - 32.0).max(240.0);
+        egui::Area::new(egui::Id::new("thumbnail_carousel"))
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -64.0])
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(20, 20, 22, 238))
+                    .stroke(Stroke::new(1.0, Color32::from_gray(60)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_strip_w);
+                        ScrollArea::horizontal()
+                            .id_salt("carousel_scroll")
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for (idx, path) in info.files.iter().enumerate() {
+                                        let is_selected = idx == info.index;
+                                        let thumb_size = Vec2::new(88.0, 62.0);
+                                        let (rect, resp) =
+                                            ui.allocate_exact_size(thumb_size, Sense::click());
+
+                                        let border_color = if is_selected {
+                                            Color32::from_rgb(96, 165, 250)
+                                        } else if resp.hovered() {
+                                            Color32::from_gray(140)
+                                        } else {
+                                            Color32::from_gray(48)
+                                        };
+                                        let stroke_w = if is_selected { 2.0 } else { 1.0 };
+
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            Color32::from_gray(28),
+                                            Stroke::new(stroke_w, border_color),
+                                            egui::StrokeKind::Inside,
+                                        );
+
+                                        if let Some(tex) = info.thumbnails.get(path) {
+                                            let inner = rect.shrink(3.0);
+                                            let tex_size = tex.size_vec2();
+                                            let scale = (inner.width() / tex_size.x.max(1.0))
+                                                .min(inner.height() / tex_size.y.max(1.0));
+                                            let draw_size = tex_size * scale;
+                                            let draw_rect = egui::Rect::from_center_size(
+                                                inner.center(),
+                                                draw_size,
+                                            );
+                                            Image::new((tex.id(), draw_size)).paint_at(ui, draw_rect);
+                                        }
+
+                                        if is_selected && resp.clicked() {
+                                            // keep current
+                                        } else if resp.clicked() {
+                                            action = Some(HudAction::SelectIndex(idx));
+                                        }
+
+                                        if let Some(name) =
+                                            path.file_name().and_then(|n| n.to_str())
+                                        {
+                                            resp.on_hover_text(name);
+                                        }
+                                    }
+                                });
+                            });
+                    });
+            });
+    }
+
+    if (!info.visible && !info.carousel_open) || info.filename.is_empty() {
         return action;
     }
 
@@ -116,8 +191,9 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
         Some((w, h)) => format!("{w} × {h}"),
         None => "Loading…".to_string(),
     };
-    let index_text = if info.total > 0 {
-        format!("{} / {}", info.index + 1, info.total)
+    let total = info.files.len();
+    let index_text = if total > 0 {
+        format!("{} / {}", info.index + 1, total)
     } else {
         "1 / 1".to_string()
     };
@@ -126,7 +202,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
         .anchor(Align2::CENTER_BOTTOM, [0.0, -14.0])
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(20, 20, 22, 230))
+                .fill(Color32::from_rgba_unmultiplied(20, 20, 22, 232))
                 .stroke(Stroke::new(1.0, Color32::from_gray(55)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 7))
@@ -139,6 +215,11 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
                         }
                         if hud_btn(ui, "▶", "Next (Right Arrow)").clicked() {
                             action = Some(HudAction::Next);
+                        }
+
+                        let strip_label = if info.carousel_open { "▼ Strip" } else { "▲ Strip" };
+                        if hud_btn(ui, strip_label, "Toggle Folder Previews (Tab)").clicked() {
+                            action = Some(HudAction::ToggleCarousel);
                         }
 
                         ui.separator();
@@ -190,7 +271,7 @@ fn hud_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
 fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let btn = Button::new(RichText::new(label).size(13.0).color(Color32::from_gray(235)))
         .fill(Color32::TRANSPARENT)
-        .min_size(egui::vec2(205.0, 26.0))
+        .min_size(egui::vec2(210.0, 26.0))
         .corner_radius(CornerRadius::same(5));
     ui.add(btn)
 }
@@ -202,7 +283,7 @@ fn menu_button_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .color(Color32::from_rgb(255, 120, 120)),
     )
     .fill(Color32::TRANSPARENT)
-    .min_size(egui::vec2(205.0, 26.0))
+    .min_size(egui::vec2(210.0, 26.0))
     .corner_radius(CornerRadius::same(5));
     ui.add(btn)
 }
