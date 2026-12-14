@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,7 @@ pub struct App {
     thumbnails: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashSet<PathBuf>,
     carousel_open: bool,
+    save_tx: Sender<(PathBuf, u32, u32, Arc<Vec<u8>>)>, 
 
     cursor_pos: [f32; 2],
     modifiers: ModifiersState,
@@ -62,9 +64,44 @@ pub struct App {
     context_menu_pos: Option<[f32; 2]>,
 }
 
+fn config_file_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Peek").join("state.ini"))
+}
+
+fn load_carousel_pref() -> bool {
+    let Some(path) = config_file_path() else {
+        return false;
+    };
+    std::fs::read_to_string(path)
+        .map(|s| s.contains("carousel_open=true"))
+        .unwrap_or(false)
+}
+
+fn save_carousel_pref(open: bool) {
+    if let Some(path) = config_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, format!("carousel_open={open}
+"));
+    }
+}
+
 impl App {
     pub fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
         let decoder = DecoderPool::new(proxy.clone());
+        let (save_tx, save_rx) = mpsc::channel::<(PathBuf, u32, u32, Arc<Vec<u8>>)>();
+        let save_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            while let Ok((path, w, h, pixels)) = save_rx.recv() {
+                let msg = match save_rotated_image(&path, w, h, &pixels) {
+                    Ok(()) => "Rotated & saved".to_string(),
+                    Err(e) => e,
+                };
+                let _ = save_proxy.send_event(AppEvent::Toast(msg));
+            }
+        });
+
         Self {
             window: None,
             renderer: None,
@@ -82,7 +119,8 @@ impl App {
             toast: None,
             thumbnails: HashMap::new(),
             thumb_requested: HashSet::new(),
-            carousel_open: false,
+            carousel_open: load_carousel_pref(),
+            save_tx,
             cursor_pos: [0.0, 0.0],
             modifiers: ModifiersState::empty(),
             dragging: false,
@@ -270,12 +308,35 @@ impl App {
         if self.files.is_empty() {
             return;
         }
-        let start = self.current_index.saturating_sub(15);
-        let end = (self.current_index + 15).min(self.files.len() - 1);
+        let start = self.current_index.saturating_sub(6);
+        let end = (self.current_index + 6).min(self.files.len() - 1);
         for path in &self.files[start..=end] {
-            if !self.thumbnails.contains_key(path) && self.thumb_requested.insert(path.clone()) {
-                self.decoder.request_thumbnail(path.clone());
+            if self.thumbnails.contains_key(path) || !self.thumb_requested.insert(path.clone()) {
+                continue;
             }
+            if let Some(entry) = self.cache.current.as_ref().filter(|e| &e.path == path) {
+                let (tw, th, rgba) = crate::decoder::downscale_rgba8(
+                    entry.gpu_image.width,
+                    entry.gpu_image.height,
+                    &entry.rgba8,
+                    140,
+                    96,
+                );
+                if let Some(renderer) = &self.renderer {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [tw as usize, th as usize],
+                        &rgba,
+                    );
+                    let handle = renderer.egui_ctx.load_texture(
+                        path.to_string_lossy(),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumbnails.insert(path.clone(), handle);
+                    continue;
+                }
+            }
+            self.decoder.request_thumbnail(path.clone());
         }
     }
 
@@ -306,7 +367,6 @@ impl App {
 
         let save_path = entry.path.clone();
         let save_pixels = Arc::clone(&new_rgba);
-        let proxy = self.proxy.clone();
 
         self.cache.current = Some(CacheEntry {
             path: entry.path,
@@ -314,13 +374,7 @@ impl App {
             gpu_image: new_gpu,
         });
 
-        rayon::spawn(move || {
-            let msg = match save_rotated_image(&save_path, new_w, new_h, &save_pixels) {
-                Ok(()) => "Rotated & saved".to_string(),
-                Err(e) => e,
-            };
-            let _ = proxy.send_event(AppEvent::Toast(msg));
-        });
+        let _ = self.save_tx.send((save_path, new_w, new_h, save_pixels));
 
         if self.carousel_open {
             self.request_carousel_thumbnails();
@@ -429,6 +483,7 @@ impl App {
 
     fn toggle_carousel(&mut self) {
         self.carousel_open = !self.carousel_open;
+        save_carousel_pref(self.carousel_open);
         if self.carousel_open {
             self.request_carousel_thumbnails();
         }
@@ -734,6 +789,7 @@ impl ApplicationHandler<AppEvent> for App {
                                 self.context_menu_pos = None;
                             } else if self.carousel_open {
                                 self.carousel_open = false;
+                                save_carousel_pref(false);
                             } else {
                                 self.stop_video();
                                 event_loop.exit();

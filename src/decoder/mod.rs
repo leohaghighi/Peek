@@ -37,13 +37,19 @@ pub struct DecodeError {
 pub struct DecoderPool {
     active_generation: Arc<AtomicU64>,
     proxy: EventLoopProxy<AppEvent>,
+    thumb_pool: rayon::ThreadPool,
 }
 
 impl DecoderPool {
     pub fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
+        let thumb_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("Failed to create thumbnail thread pool");
         Self {
             active_generation: Arc::new(AtomicU64::new(0)),
             proxy,
+            thumb_pool,
         }
     }
 
@@ -89,10 +95,10 @@ impl DecoderPool {
         });
     }
 
-    /// Decodes a compact thumbnail (max 140x96) off-thread for the expandable carousel.
+    /// Decodes a compact thumbnail (max 140x96) on the 2-thread pool so UI stays lag-free.
     pub fn request_thumbnail(&self, path: PathBuf) {
         let proxy = self.proxy.clone();
-        rayon::spawn(move || {
+        self.thumb_pool.spawn(move || {
             let decoded = if video::is_video_file(&path) {
                 video::extract_video_thumbnail(&path, 140, 96)
             } else {
@@ -125,7 +131,7 @@ fn decode_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
-fn downscale_rgba8(
+pub fn downscale_rgba8(
     width: u32,
     height: u32,
     rgba8: &[u8],

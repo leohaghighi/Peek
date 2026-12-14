@@ -31,12 +31,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
         vec2<f32>(-0.5,  0.5),
     );
     var uvs = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
         vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
     );
 
     let px_pos = corners[vid] * (view.image_size * view.zoom) + view.pan;

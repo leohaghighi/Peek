@@ -43,33 +43,16 @@ pub fn decode_raster(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// Rotates an RGBA8 buffer 90 degrees clockwise (cw = true) or counter-clockwise (cw = false).
 pub fn rotate_rgba8(width: u32, height: u32, rgba8: &[u8], cw: bool) -> (u32, u32, Vec<u8>) {
-    let w = width as usize;
-    let h = height as usize;
-    let mut out = vec![0u8; w * h * 4];
-
-    if cw {
-        for y in 0..h {
-            for x in 0..w {
-                let src = (y * w + x) * 4;
-                let dst_x = h - 1 - y;
-                let dst_y = x;
-                let dst = (dst_y * h + dst_x) * 4;
-                out[dst..dst + 4].copy_from_slice(&rgba8[src..src + 4]);
-            }
-        }
+    let Some(img) = RgbaImage::from_raw(width, height, rgba8.to_vec()) else {
+        return (width, height, rgba8.to_vec());
+    };
+    let rotated = if cw {
+        image::imageops::rotate90(&img)
     } else {
-        for y in 0..h {
-            for x in 0..w {
-                let src = (y * w + x) * 4;
-                let dst_x = y;
-                let dst_y = w - 1 - x;
-                let dst = (dst_y * h + dst_x) * 4;
-                out[dst..dst + 4].copy_from_slice(&rgba8[src..src + 4]);
-            }
-        }
-    }
-
-    (height, width, out)
+        image::imageops::rotate270(&img)
+    };
+    let (rw, rh) = rotated.dimensions();
+    (rw, rh, rotated.into_raw())
 }
 
 /// Saves an RGBA8 buffer back to disk in its original format when writable.
