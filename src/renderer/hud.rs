@@ -12,6 +12,7 @@ pub enum HudAction {
     Next,
     SelectIndex(usize),
     ToggleCarousel,
+    ToggleVideoPause,
     RotateLeft,
     RotateRight,
     ToggleFit,
@@ -25,6 +26,8 @@ pub struct HudInfo<'a> {
     pub resolution: Option<(u32, u32)>,
     pub zoom_percent: f32,
     pub is_actual_pixels: bool,
+    pub is_video: bool,
+    pub is_video_paused: bool,
     pub index: usize,
     pub files: &'a [PathBuf],
     pub thumbnails: &'a HashMap<PathBuf, egui::TextureHandle>,
@@ -85,14 +88,26 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
                                 action = Some(HudAction::OpenWith);
                             }
                             ui.separator();
+                            if info.is_video {
+                                let label = if info.is_video_paused {
+                                    "Play Video              Space"
+                                } else {
+                                    "Pause Video            Space"
+                                };
+                                if menu_button(ui, label).clicked() {
+                                    action = Some(HudAction::ToggleVideoPause);
+                                }
+                            }
                             if menu_button(ui, "Copy Image          Ctrl+C").clicked() {
                                 action = Some(HudAction::Copy);
                             }
-                            if menu_button(ui, "Rotate Left          Ctrl+L").clicked() {
-                                action = Some(HudAction::RotateLeft);
-                            }
-                            if menu_button(ui, "Rotate Right        Ctrl+R").clicked() {
-                                action = Some(HudAction::RotateRight);
+                            if !info.is_video {
+                                if menu_button(ui, "Rotate Left          Ctrl+L").clicked() {
+                                    action = Some(HudAction::RotateLeft);
+                                }
+                                if menu_button(ui, "Rotate Right        Ctrl+R").clicked() {
+                                    action = Some(HudAction::RotateRight);
+                                }
                             }
                             let zoom_label = if info.is_actual_pixels {
                                 "Fit to Window             0"
@@ -165,9 +180,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
                                             Image::new((tex.id(), draw_size)).paint_at(ui, draw_rect);
                                         }
 
-                                        if is_selected && resp.clicked() {
-                                            // keep current
-                                        } else if resp.clicked() {
+                                        if !is_selected && resp.clicked() {
                                             action = Some(HudAction::SelectIndex(idx));
                                         }
 
@@ -224,11 +237,18 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
 
                         ui.separator();
 
-                        if hud_btn(ui, "↺", "Rotate Left & Save (Ctrl+L)").clicked() {
-                            action = Some(HudAction::RotateLeft);
-                        }
-                        if hud_btn(ui, "↻", "Rotate Right & Save (Ctrl+R)").clicked() {
-                            action = Some(HudAction::RotateRight);
+                        if info.is_video {
+                            let play_label = if info.is_video_paused { "Play" } else { "Pause" };
+                            if hud_btn(ui, play_label, "Play / Pause (Space)").clicked() {
+                                action = Some(HudAction::ToggleVideoPause);
+                            }
+                        } else {
+                            if hud_btn(ui, "↺", "Rotate Left & Save (Ctrl+L)").clicked() {
+                                action = Some(HudAction::RotateLeft);
+                            }
+                            if hud_btn(ui, "↻", "Rotate Right & Save (Ctrl+R)").clicked() {
+                                action = Some(HudAction::RotateRight);
+                            }
                         }
 
                         let zoom_btn_text = if info.is_actual_pixels { "Fit" } else { "1:1" };
@@ -236,7 +256,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &HudInfo<'_>) -> Option<HudAction> {
                             action = Some(HudAction::ToggleFit);
                         }
 
-                        if hud_btn(ui, "Copy", "Copy Image (Ctrl+C)").clicked() {
+                        if hud_btn(ui, "Copy", "Copy Frame (Ctrl+C)").clicked() {
                             action = Some(HudAction::Copy);
                         }
                         if hud_btn(ui, "Trash", "Move to Recycle Bin (Del)").clicked() {

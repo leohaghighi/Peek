@@ -1,8 +1,8 @@
 [package]
 name = "peek"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
-description = "Ultra-fast, lightweight native Windows 11 image viewer"
+description = "Ultra-fast, lightweight native Windows 11 image and video viewer"
 
 [dependencies]
 winit = "0.30"

@@ -10,8 +10,9 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::cache::ThreeSlotCache;
+use crate::cache::{CacheEntry, ThreeSlotCache};
 use crate::decoder::raster::{rotate_rgba8, save_rotated_image};
+use crate::decoder::video::{is_video_file, VideoSession};
 use crate::decoder::{DecodeError, DecodedImage, DecoderPool, ThumbnailData};
 use crate::directory::{scan_directory, DirectoryListing};
 use crate::platform::{apply_dark_titlebar, open_with_dialog};
@@ -24,6 +25,7 @@ const TOAST_DURATION_SECS: u64 = 2;
 #[derive(Debug)]
 pub enum AppEvent {
     ImageDecoded(DecodedImage),
+    VideoFrame(DecodedImage),
     ThumbnailDecoded(ThumbnailData),
     DecodeFailed(DecodeError),
     DirectoryScanned(DirectoryListing),
@@ -37,6 +39,8 @@ pub struct App {
     decoder: DecoderPool,
     cache: ThreeSlotCache,
     viewport: Viewport,
+    video_session: Option<VideoSession>,
+    video_initialized_size: bool,
 
     initial_path: Option<PathBuf>,
     files: Vec<PathBuf>,
@@ -68,6 +72,8 @@ impl App {
             decoder,
             cache: ThreeSlotCache::new(),
             viewport: Viewport::new(),
+            video_session: None,
+            video_initialized_size: false,
             initial_path,
             files: Vec::new(),
             current_index: 0,
@@ -87,6 +93,29 @@ impl App {
         }
     }
 
+    fn stop_video(&mut self) {
+        if let Some(mut session) = self.video_session.take() {
+            session.stop();
+        }
+        self.video_initialized_size = false;
+    }
+
+    fn start_current_media(&mut self, path: PathBuf, generation: u64) {
+        self.stop_video();
+        if is_video_file(&path) {
+            match VideoSession::start(path, generation, self.proxy.clone()) {
+                Ok(session) => {
+                    self.video_session = Some(session);
+                }
+                Err(msg) => {
+                    self.error_message = Some(msg);
+                }
+            }
+        } else {
+            self.decoder.request_decode(path, generation, false);
+        }
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
         if let Some(w) = &self.window {
@@ -95,6 +124,7 @@ impl App {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        self.stop_video();
         self.cache.clear();
         self.thumbnails.clear();
         self.thumb_requested.clear();
@@ -105,7 +135,7 @@ impl App {
 
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
-        self.decoder.request_decode(path.clone(), generation, false);
+        self.start_current_media(path.clone(), generation);
 
         if let Some(window) = &self.window {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
@@ -149,6 +179,7 @@ impl App {
         if target_index >= self.files.len() || target_index == self.current_index {
             return;
         }
+        self.stop_video();
         self.error_message = None;
         self.context_menu_pos = None;
         self.current_index = target_index;
@@ -157,7 +188,7 @@ impl App {
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
-            self.decoder.request_decode(curr.clone(), generation, false);
+            self.start_current_media(curr.clone(), generation);
             if let Some(window) = &self.window {
                 let name = curr.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
                 window.set_title(&format!("{name} — Peek"));
@@ -174,6 +205,7 @@ impl App {
         if self.files.len() <= 1 {
             return;
         }
+        self.stop_video();
         self.error_message = None;
         self.context_menu_pos = None;
         let generation = self.decoder.next_generation();
@@ -191,11 +223,16 @@ impl App {
             self.cache.step_backward();
         }
 
-        if let Some(entry) = &self.cache.current {
-            self.viewport
-                .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
-        } else if let Some(curr) = self.current_path().map(Path::to_path_buf) {
-            self.decoder.request_decode(curr, generation, false);
+        if let Some(curr) = self.current_path().map(Path::to_path_buf) {
+            if is_video_file(&curr) {
+                self.cache.current = None;
+                self.start_current_media(curr, generation);
+            } else if let Some(entry) = &self.cache.current {
+                self.viewport
+                    .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
+            } else {
+                self.start_current_media(curr, generation);
+            }
         }
 
         self.prefetch_neighbors(generation);
@@ -216,13 +253,13 @@ impl App {
 
     fn prefetch_neighbors(&self, generation: u64) {
         if let Some(next) = self.next_path() {
-            if !self.cache.contains(next) {
+            if !self.cache.contains(next) && !is_video_file(next) {
                 self.decoder
                     .request_decode(next.to_path_buf(), generation, true);
             }
         }
         if let Some(prev) = self.prev_path() {
-            if !self.cache.contains(prev) {
+            if !self.cache.contains(prev) && !is_video_file(prev) {
                 self.decoder
                     .request_decode(prev.to_path_buf(), generation, true);
             }
@@ -243,6 +280,9 @@ impl App {
     }
 
     fn rotate_current(&mut self, cw: bool) {
+        if self.current_path().is_some_and(is_video_file) {
+            return;
+        }
         let Some(entry) = self.cache.current.take() else {
             return;
         };
@@ -261,7 +301,6 @@ impl App {
         let new_gpu = renderer.upload_rgba8(new_w, new_h, &new_rgba);
         self.viewport.set_image_size(new_w, new_h);
 
-        // Refresh thumbnail in carousel if present
         self.thumbnails.remove(&entry.path);
         self.thumb_requested.remove(&entry.path);
 
@@ -269,7 +308,7 @@ impl App {
         let save_pixels = Arc::clone(&new_rgba);
         let proxy = self.proxy.clone();
 
-        self.cache.current = Some(crate::cache::CacheEntry {
+        self.cache.current = Some(CacheEntry {
             path: entry.path,
             rgba8: new_rgba,
             gpu_image: new_gpu,
@@ -322,6 +361,7 @@ impl App {
             return;
         };
         self.context_menu_pos = None;
+        self.stop_video();
 
         if let Err(e) = trash::delete(&path) {
             self.show_toast(format!("Delete failed: {e}"));
@@ -352,17 +392,19 @@ impl App {
         self.active_generation = generation;
 
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
-            if self.cache.next.as_ref().is_some_and(|e| e.path == curr) {
-                self.cache.current = self.cache.next.take();
-            } else if self.cache.prev.as_ref().is_some_and(|e| e.path == curr) {
-                self.cache.current = self.cache.prev.take();
+            if !is_video_file(&curr) {
+                if self.cache.next.as_ref().is_some_and(|e| e.path == curr) {
+                    self.cache.current = self.cache.next.take();
+                } else if self.cache.prev.as_ref().is_some_and(|e| e.path == curr) {
+                    self.cache.current = self.cache.prev.take();
+                }
             }
 
             if let Some(entry) = &self.cache.current {
                 self.viewport
                     .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
             } else {
-                self.decoder.request_decode(curr.clone(), generation, false);
+                self.start_current_media(curr.clone(), generation);
             }
 
             if let Some(window) = &self.window {
@@ -392,12 +434,23 @@ impl App {
         }
     }
 
+    fn toggle_video_pause(&mut self) {
+        if let Some(session) = &self.video_session {
+            let paused = session.toggle_pause();
+            self.show_toast(if paused { "Paused" } else { "Playing" });
+        }
+    }
+
     fn handle_hud_action(&mut self, action: HudAction) {
         match action {
             HudAction::Prev => self.step(false),
             HudAction::Next => self.step(true),
             HudAction::SelectIndex(idx) => self.jump_to(idx),
             HudAction::ToggleCarousel => self.toggle_carousel(),
+            HudAction::ToggleVideoPause => {
+                self.context_menu_pos = None;
+                self.toggle_video_pause();
+            }
             HudAction::RotateLeft => {
                 self.context_menu_pos = None;
                 self.rotate_current(false);
@@ -492,6 +545,27 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            AppEvent::VideoFrame(frame) => {
+                if frame.generation != self.active_generation {
+                    return;
+                }
+                if let Some(renderer) = &self.renderer {
+                    let gpu_img = renderer.upload_rgba8(frame.width, frame.height, &frame.rgba8);
+                    if !self.video_initialized_size {
+                        self.viewport.set_image_size(frame.width, frame.height);
+                        self.video_initialized_size = true;
+                        self.error_message = None;
+                    }
+                    self.cache.current = Some(CacheEntry {
+                        path: frame.path,
+                        rgba8: frame.rgba8,
+                        gpu_image: gpu_img,
+                    });
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
             AppEvent::ThumbnailDecoded(thumb) => {
                 if let Some(renderer) = &self.renderer {
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(
@@ -513,7 +587,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::DecodeFailed(err) => {
                 if self.current_path() == Some(err.path.as_path()) {
-                    self.error_message = Some(format!("Cannot open image: {}", err.message));
+                    self.error_message = Some(format!("Cannot open media: {}", err.message));
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -546,7 +620,10 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.stop_video();
+                event_loop.exit();
+            }
 
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -658,12 +735,14 @@ impl ApplicationHandler<AppEvent> for App {
                             } else if self.carousel_open {
                                 self.carousel_open = false;
                             } else {
+                                self.stop_video();
                                 event_loop.exit();
                             }
                             if let Some(w) = &self.window {
                                 w.request_redraw();
                             }
                         }
+                        KeyCode::Space => self.toggle_video_pause(),
                         KeyCode::Tab => {
                             self.toggle_carousel();
                             if let Some(w) = &self.window {
@@ -694,6 +773,12 @@ impl ApplicationHandler<AppEvent> for App {
             }
 
             WindowEvent::RedrawRequested => {
+                let current_is_video = self.current_path().is_some_and(is_video_file);
+                let is_video_paused = self
+                    .video_session
+                    .as_ref()
+                    .is_some_and(VideoSession::is_paused);
+
                 let filename = self
                     .files
                     .get(self.current_index)
@@ -704,7 +789,7 @@ impl ApplicationHandler<AppEvent> for App {
                 let status = if let Some(err) = &self.error_message {
                     Some(err.as_str())
                 } else if self.files.is_empty() {
-                    Some("Drop an image here or open a file with Peek")
+                    Some("Drop an image or video here, or open a file with Peek")
                 } else {
                     None
                 };
@@ -726,6 +811,8 @@ impl ApplicationHandler<AppEvent> for App {
                     resolution: gpu_img.map(|g| (g.width, g.height)),
                     zoom_percent: self.viewport.zoom * 100.0,
                     is_actual_pixels: self.viewport.mode == ZoomMode::ActualPixels,
+                    is_video: current_is_video,
+                    is_video_paused,
                     index: self.current_index,
                     files: &self.files,
                     thumbnails: &self.thumbnails,

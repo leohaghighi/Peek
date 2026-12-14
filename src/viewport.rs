@@ -5,7 +5,6 @@ pub enum ZoomMode {
     Custom,
 }
 
-/// Camera state in physical pixel coordinates relative to viewport center.
 #[derive(Debug, Clone)]
 pub struct Viewport {
     pub zoom: f32,

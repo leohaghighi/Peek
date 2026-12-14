@@ -8,8 +8,8 @@ labels: bug
 **Describe the bug**
 A clear description of what happened.
 
-**Image format / file details**
-- Format (e.g., PNG, PSD, SVG, EXR):
+**Media format / file details**
+- Format (e.g., PNG, PSD, SVG, EXR, MP4):
 - Approximate resolution / file size:
 
 **Steps to reproduce**

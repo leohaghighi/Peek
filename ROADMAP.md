@@ -1,10 +1,11 @@
 # Project Roadmap
 
-## v1.0 — Core Viewer (Included)
+## v1.1 — Core Viewer, Video & Installer (Included)
 - [x] DirectX 12 GPU-accelerated rendering via `wgpu`
 - [x] Off-thread decoding with generation-based cancellation
 - [x] 3-slot (`prev` / `current` / `next`) texture cache
 - [x] Pure-Rust decoders: PNG, JPEG, WebP, BMP, GIF, TIFF, TGA, ICO, SVG, EXR/HDR, PSD
+- [x] On-demand FFmpeg video playback (MP4, MKV, MOV, WebM, AVI, WMV) with 0 ms image startup overhead
 - [x] EXIF orientation auto-rotation
 - [x] Natural filename sorting (`img2` before `img10`)
 - [x] Cursor-centered zoom, pan clamping, Fit ↔ 100% toggle
@@ -14,10 +15,9 @@
 - [x] Copy image to clipboard (`Ctrl+C`)
 - [x] Right-click context menu with Windows **Open with…**
 - [x] Delete to Windows Recycle Bin (`Del`)
-- [x] CLI file association & drag-and-drop support
+- [x] Inno Setup Windows installer (`Peek-Setup-x64.exe`) with **Open with** & upgrade support
 
-## v1.1 — Polish & Media
-- [ ] Video playback (MP4 / MKV / MOV via Windows Media Foundation)
+## v1.2 — Future Polish
+- [ ] Video timeline scrubber & audio playback
 - [ ] Animated GIF & animated WebP frame playback
-- [ ] Checkerboard toggle for transparent PNG/SVG/PSD
 - [ ] Fullscreen mode (`F11`)

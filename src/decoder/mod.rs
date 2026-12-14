@@ -1,6 +1,7 @@
 mod psd_decode;
 pub mod raster;
 mod svg;
+pub mod video;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +47,6 @@ impl DecoderPool {
         }
     }
 
-    /// Bumps the generation counter so any in-flight decodes for skipped images cancel early.
     pub fn next_generation(&self) -> u64 {
         self.active_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -55,8 +55,11 @@ impl DecoderPool {
         self.active_generation.load(Ordering::Acquire)
     }
 
-    /// Dispatches an off-thread decode job on the global Rayon pool.
     pub fn request_decode(&self, path: PathBuf, generation: u64, is_prefetch: bool) {
+        if video::is_video_file(&path) {
+            return;
+        }
+
         let active_gen = Arc::clone(&self.active_generation);
         let proxy = self.proxy.clone();
 
@@ -90,8 +93,13 @@ impl DecoderPool {
     pub fn request_thumbnail(&self, path: PathBuf) {
         let proxy = self.proxy.clone();
         rayon::spawn(move || {
-            if let Ok((w, h, rgba)) = decode_file(&path) {
-                let (tw, th, thumb_rgba) = downscale_rgba8(w, h, &rgba, 140, 96);
+            let decoded = if video::is_video_file(&path) {
+                video::extract_video_thumbnail(&path, 140, 96)
+            } else {
+                decode_file(&path).map(|(w, h, rgba)| downscale_rgba8(w, h, &rgba, 140, 96))
+            };
+
+            if let Ok((tw, th, thumb_rgba)) = decoded {
                 let _ = proxy.send_event(AppEvent::ThumbnailDecoded(ThumbnailData {
                     path,
                     width: tw,

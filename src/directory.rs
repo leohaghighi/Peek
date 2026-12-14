@@ -1,16 +1,20 @@
 use std::path::{Path, PathBuf};
 
+use crate::decoder::video::is_video_file;
 use crate::platform::natural_cmp;
 
-const SUPPORTED_EXTENSIONS: &[&str] = &[
+const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "tga", "ico", "svg", "exr", "hdr",
     "psd",
 ];
 
-pub fn is_supported_image(path: &Path) -> bool {
+pub fn is_supported_media(path: &Path) -> bool {
+    if is_video_file(path) {
+        return true;
+    }
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| SUPPORTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
 }
 
@@ -20,7 +24,7 @@ pub struct DirectoryListing {
     pub current_index: usize,
 }
 
-/// Scans `target_file`'s parent directory, filters supported images,
+/// Scans `target_file`'s parent directory, filters supported media,
 /// natural-sorts them, and returns the index of `target_file`.
 pub fn scan_directory(target_file: &Path) -> Option<DirectoryListing> {
     let parent = target_file.parent()?;
@@ -29,7 +33,7 @@ pub fn scan_directory(target_file: &Path) -> Option<DirectoryListing> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(parent)
         .ok()?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_file() && is_supported_image(path))
+        .filter(|path| path.is_file() && is_supported_media(path))
         .collect();
 
     files.sort_by(|a, b| {
