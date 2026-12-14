@@ -79,7 +79,7 @@ pub fn open_with_dialog(path: &Path) {
             oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
         };
         unsafe {
-            let _ = SHOpenWithDialog(WinHWND::default(), Some(&info));
+            let _ = SHOpenWithDialog(WinHWND::default(), &info);
         }
     });
 }

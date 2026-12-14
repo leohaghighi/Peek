@@ -80,7 +80,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(win11_surface)
-                    .stroke(Stroke::new(1.0, win11_border))
+                    .stroke(Stroke::new(1.0_f32, win11_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(18, 12))
                     .show(ui, |ui| {
@@ -95,7 +95,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(win11_surface)
-                    .stroke(Stroke::new(1.0, win11_border))
+                    .stroke(Stroke::new(1.0_f32, win11_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(14, 7))
                     .show(ui, |ui| {
@@ -116,7 +116,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(32, 32, 34))
-                    .stroke(Stroke::new(1.0, win11_border))
+                    .stroke(Stroke::new(1.0_f32, win11_border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(16)),
             )
@@ -228,7 +228,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(36, 36, 39, 250))
-                    .stroke(Stroke::new(1.0, win11_border))
+                    .stroke(Stroke::new(1.0_f32, win11_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
@@ -296,7 +296,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
             .show(ctx, |ui| {
                 let frame_resp = egui::Frame::new()
                     .fill(win11_surface)
-                    .stroke(Stroke::new(1.0, win11_border))
+                    .stroke(Stroke::new(1.0_f32, win11_border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
@@ -328,7 +328,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                         } else {
                                             Color32::from_gray(52)
                                         };
-                                        let stroke_w = if is_selected { 2.0 } else { 1.0 };
+                                        let stroke_w = if is_selected { 2.0_f32 } else { 1.0_f32 };
 
                                         ui.painter().rect(
                                             rect,
@@ -411,7 +411,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(win11_surface)
-                .stroke(Stroke::new(1.0, win11_border))
+                .stroke(Stroke::new(1.0_f32, win11_border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
@@ -566,7 +566,7 @@ fn icon_btn(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Respons
         .rect_filled(rect, CornerRadius::same(6), bg);
 
     let fg = Color32::from_gray(235);
-    let stroke = Stroke::new(1.5, fg);
+    let stroke = Stroke::new(1.5_f32, fg);
     let c = rect.center();
     let p = ui.painter();
 

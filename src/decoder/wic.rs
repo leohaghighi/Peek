@@ -30,7 +30,7 @@ pub fn decode_with_wic(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         factory.CreateDecoderFromFilename(
             &hpath,
             None,
-            GENERIC_READ_ACCESS,
+            windows::Win32::Foundation::GENERIC_ACCESS_RIGHTS(GENERIC_READ_ACCESS),
             WICDecodeMetadataCacheOnDemand,
         )
     }
@@ -58,7 +58,7 @@ pub fn decode_with_wic(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 
     let stride = w * 4;
     let mut buf = vec![0u8; (stride * h) as usize];
-    unsafe { converter.CopyPixels(None, stride, &mut buf) }
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut buf) }
         .map_err(|e| format!("WIC pixel copy failed: {e}"))?;
 
     Ok((w, h, buf))
