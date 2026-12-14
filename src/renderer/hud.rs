@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{
-    Align2, Button, Color32, CornerRadius, Image, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
-    Slider, Stroke, Vec2,
+    Align2, Color32, CornerRadius, Image, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Slider,
+    Stroke, Vec2,
 };
 
 use crate::config::AppConfig;
@@ -17,7 +17,10 @@ pub enum HudAction {
     RequestThumbnailRange(usize, usize),
     ToggleCarousel,
     ToggleVideoPause,
+    ScrubVideo(f64),
     SeekVideo(f64),
+    ToggleMute,
+    VolumeChanged(f32),
     RotateLeft,
     RotateRight,
     ToggleFit,
@@ -41,11 +44,14 @@ enum VectorIcon {
     Strip,
     RotateLeft,
     RotateRight,
+    Fit,
     Copy,
     Trash,
     Settings,
     Play,
     Pause,
+    Volume,
+    Muted,
 }
 
 pub struct HudInfo<'a> {
@@ -145,6 +151,27 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                             .step_by(0.5),
                     );
                     if delay_resp.drag_stopped() || (delay_resp.changed() && !delay_resp.dragged())
+                    {
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Scroll zoom speed:");
+                    let zoom_resp = ui.add(
+                        Slider::new(&mut info.config.scroll_zoom_speed, 0.25..=3.0).step_by(0.05),
+                    );
+                    if zoom_resp.drag_stopped() || (zoom_resp.changed() && !zoom_resp.dragged()) {
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Strip scroll speed:");
+                    let strip_resp = ui.add(
+                        Slider::new(&mut info.config.strip_scroll_speed, 0.5..=5.0).step_by(0.25),
+                    );
+                    if strip_resp.drag_stopped() || (strip_resp.changed() && !strip_resp.dragged())
                     {
                         changed = true;
                     }
@@ -314,11 +341,15 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                             .id_salt("carousel_scroll")
                             .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                             .show(ui, |ui| {
-                                // Translate vertical mouse wheel to horizontal scroll when hovering strip
-                                if ui.rect_contains_pointer(ui.max_rect()) {
-                                    let dy = ui.input(|i| i.raw_scroll_delta.y);
-                                    if dy.abs() > 0.1 {
-                                        ui.scroll_with_delta(Vec2::new(dy * 1.5, 0.0));
+                                // Translate vertical mouse wheel to horizontal scroll reliably
+                                if ui.rect_contains_pointer(ui.clip_rect()) {
+                                    let delta = ui.input(|i| i.raw_scroll_delta);
+                                    if delta.y.abs() > 0.1 && delta.x.abs() < 0.1 {
+                                        ui.scroll_with_delta(Vec2::new(
+                                            delta.y * info.config.strip_scroll_speed,
+                                            0.0,
+                                        ));
+                                        ctx.request_repaint();
                                     }
                                 }
 
@@ -366,7 +397,6 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                             let inner = rect.shrink(2.0);
                                             let tex_size = tex.size_vec2();
                                             if info.config.crop_thumbnails {
-                                                // Center-crop UV to fill tile cleanly
                                                 let inner_aspect = inner.width() / inner.height();
                                                 let tex_aspect =
                                                     tex_size.x / tex_size.y.max(1.0);
@@ -434,7 +464,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
         "1 / 1".to_string()
     };
 
-    let hud_width = 380.0_f32;
+    let hud_width = 420.0_f32;
 
     egui::Area::new(egui::Id::new("bottom_hud"))
         .anchor(Align2::CENTER_BOTTOM, [0.0, -12.0])
@@ -448,12 +478,14 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                     ui.set_width(hud_width);
                     ui.spacing_mut().item_spacing.y = 5.0;
 
-                    // Video seek bar + Play/Pause button
+                    // Video seek bar + Play/Pause + Mute + Volume slider
                     if info.is_video {
                         let dur = info.video_duration.max(0.0);
                         let drag_id = egui::Id::new("video_seek_drag");
+                        let last_scrub_id = egui::Id::new("video_last_scrub_pts");
                         let drag_pts: Option<f64> = ctx.data(|d| d.get_temp(drag_id));
-                        let mut pts = drag_pts.unwrap_or(info.video_pts).clamp(0.0, dur.max(0.001));
+                        let mut pts =
+                            drag_pts.unwrap_or(info.video_pts).clamp(0.0, dur.max(0.001));
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -462,7 +494,9 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                             } else {
                                 VectorIcon::Pause
                             };
-                            if icon_btn(ui, play_icon, "Play / Pause (Space)", true).clicked() {
+                            if icon_btn(ui, play_icon, "Play / Pause (Space)", true, false)
+                                .clicked()
+                            {
                                 actions.push(HudAction::ToggleVideoPause);
                             }
 
@@ -472,7 +506,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                     .color(Color32::from_gray(200)),
                             );
 
-                            let slider_w = (hud_width - 130.0).max(160.0);
+                            let slider_w = (hud_width - 224.0).max(120.0);
                             ui.spacing_mut().slider_width = slider_w;
                             let slider = ui.add_enabled(
                                 dur > 0.0,
@@ -483,13 +517,25 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
 
                             if slider.dragged() {
                                 ctx.data_mut(|d| d.insert_temp(drag_id, pts));
+                                let last_scrub: Option<f64> =
+                                    ctx.data(|d| d.get_temp(last_scrub_id));
+                                if last_scrub.map_or(true, |prev| (pts - prev).abs() >= 0.05) {
+                                    ctx.data_mut(|d| d.insert_temp(last_scrub_id, pts));
+                                    actions.push(HudAction::ScrubVideo(pts));
+                                }
                             } else if slider.drag_stopped()
                                 || (slider.clicked() && !slider.dragged())
                             {
-                                ctx.data_mut(|d| d.remove::<f64>(drag_id));
+                                ctx.data_mut(|d| {
+                                    d.remove::<f64>(drag_id);
+                                    d.remove::<f64>(last_scrub_id);
+                                });
                                 actions.push(HudAction::SeekVideo(pts));
                             } else if drag_pts.is_some() && !slider.is_pointer_button_down_on() {
-                                ctx.data_mut(|d| d.remove::<f64>(drag_id));
+                                ctx.data_mut(|d| {
+                                    d.remove::<f64>(drag_id);
+                                    d.remove::<f64>(last_scrub_id);
+                                });
                             }
 
                             ui.label(
@@ -497,23 +543,52 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                     .size(11.5)
                                     .color(Color32::from_gray(160)),
                             );
+
+                            let vol_icon = if info.config.video_muted || info.config.video_volume <= 0.001 {
+                                VectorIcon::Muted
+                            } else {
+                                VectorIcon::Volume
+                            };
+                            if icon_btn(ui, vol_icon, "Mute / Unmute (M)", true, false).clicked() {
+                                actions.push(HudAction::ToggleMute);
+                            }
+
+                            let mut vol = if info.config.video_muted {
+                                0.0
+                            } else {
+                                info.config.video_volume
+                            };
+                            ui.spacing_mut().slider_width = 52.0;
+                            let vol_resp = ui.add(
+                                Slider::new(&mut vol, 0.0..=1.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            );
+                            if vol_resp.changed() {
+                                actions.push(HudAction::VolumeChanged(vol));
+                            }
+                            vol_resp.on_hover_text(format!("Volume: {:.0}%", vol * 100.0));
                         });
                     }
 
                     // Row 1: Action Buttons (fixed width & centered so positions never shift)
-                    // Total width: 8 * 28 + 32 + 9 (divider) + 9 * 6 (gaps) = 319.0
-                    let btn_row_w = 319.0_f32;
+                    // 9 buttons * 28 + 1 divider * 9 + 9 gaps * 6 = 315.0
+                    let btn_row_w = 315.0_f32;
                     let left_pad = ((hud_width - btn_row_w) * 0.5).max(0.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if left_pad > 0.0 {
+                        if left_pad > 6.0 {
                             ui.allocate_exact_size(Vec2::new(left_pad - 6.0, 26.0), Sense::hover());
                         }
 
-                        if icon_btn(ui, VectorIcon::Prev, "Previous (Left Arrow)", true).clicked() {
+                        if icon_btn(ui, VectorIcon::Prev, "Previous (Left Arrow)", true, false)
+                            .clicked()
+                        {
                             actions.push(HudAction::Prev);
                         }
-                        if icon_btn(ui, VectorIcon::Next, "Next (Right Arrow)", true).clicked() {
+                        if icon_btn(ui, VectorIcon::Next, "Next (Right Arrow)", true, false)
+                            .clicked()
+                        {
                             actions.push(HudAction::Next);
                         }
                         if icon_btn(
@@ -521,6 +596,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                             VectorIcon::Strip,
                             "Toggle Thumbnail Strip (Tab)",
                             true,
+                            info.config.carousel_open,
                         )
                         .clicked()
                         {
@@ -543,6 +619,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                             VectorIcon::RotateLeft,
                             "Rotate Left & Save (Ctrl+L)",
                             !info.is_video,
+                            false,
                         )
                         .clicked()
                         {
@@ -553,38 +630,49 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                             VectorIcon::RotateRight,
                             "Rotate Right & Save (Ctrl+R)",
                             !info.is_video,
+                            false,
                         )
                         .clicked()
                         {
                             actions.push(HudAction::RotateRight);
                         }
 
-                        let zoom_btn_text = if info.is_actual_pixels { "Fit" } else { "1:1" };
-                        let zoom_btn = Button::new(
-                            RichText::new(zoom_btn_text)
-                                .size(12.0)
-                                .color(Color32::from_gray(235)),
-                        )
-                        .fill(Color32::from_gray(44))
-                        .min_size(Vec2::new(32.0, 26.0))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui
-                            .add(zoom_btn)
-                            .on_hover_text("Toggle Fit / 100% (0 / 1)")
+                        let fit_tip = if info.is_actual_pixels {
+                            "Fit to Window (0)"
+                        } else {
+                            "Actual Size 100% (1)"
+                        };
+                        if icon_btn(ui, VectorIcon::Fit, fit_tip, true, info.is_actual_pixels)
                             .clicked()
                         {
                             actions.push(HudAction::ToggleFit);
                         }
 
-                        if icon_btn(ui, VectorIcon::Copy, "Copy Image (Ctrl+C)", true).clicked() {
+                        if icon_btn(
+                            ui,
+                            VectorIcon::Copy,
+                            "Copy Image (Ctrl+C)",
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
                             actions.push(HudAction::Copy);
                         }
-                        if icon_btn(ui, VectorIcon::Trash, "Delete to Recycle Bin (Del)", true)
-                            .clicked()
+                        if icon_btn(
+                            ui,
+                            VectorIcon::Trash,
+                            "Delete to Recycle Bin (Del)",
+                            true,
+                            false,
+                        )
+                        .clicked()
                         {
                             actions.push(HudAction::Delete);
                         }
-                        if icon_btn(ui, VectorIcon::Settings, "Settings", true).clicked() {
+                        if icon_btn(ui, VectorIcon::Settings, "Settings", true, info.settings_open)
+                            .clicked()
+                        {
                             actions.push(HudAction::OpenSettings);
                         }
                     });
@@ -619,6 +707,7 @@ fn icon_btn(
     icon: VectorIcon,
     tooltip: &str,
     enabled: bool,
+    active: bool,
 ) -> egui::Response {
     let size = Vec2::new(28.0, 26.0);
     let sense = if enabled {
@@ -631,6 +720,8 @@ fn icon_btn(
         Color32::from_gray(36)
     } else if resp.is_pointer_button_down_on() {
         Color32::from_gray(64)
+    } else if active {
+        Color32::from_rgb(56, 74, 86)
     } else if resp.hovered() {
         Color32::from_gray(54)
     } else {
@@ -639,10 +730,12 @@ fn icon_btn(
     ui.painter()
         .rect_filled(rect, CornerRadius::same(6), bg);
 
-    let fg = if enabled {
-        Color32::from_gray(235)
-    } else {
+    let fg = if !enabled {
         Color32::from_gray(100)
+    } else if active {
+        Color32::from_rgb(96, 205, 255)
+    } else {
+        Color32::from_gray(235)
     };
     let stroke = Stroke::new(1.5_f32, fg);
     let c = rect.center();
@@ -672,47 +765,120 @@ fn icon_btn(
             ));
         }
         VectorIcon::Strip => {
-            for dx in [-6.5_f32, 0.0, 6.5] {
-                let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y), Vec2::new(4.5, 6.5));
-                p.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            // Viewer frame with top preview pane and bottom strip dots
+            let outer = Rect::from_center_size(c, Vec2::new(15.0, 12.0));
+            p.rect_stroke(outer, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let inner = Rect::from_min_max(
+                Pos2::new(outer.left() + 2.5, outer.top() + 2.5),
+                Pos2::new(outer.right() - 2.5, outer.bottom() - 4.5),
+            );
+            p.rect_stroke(
+                inner,
+                CornerRadius::same(1),
+                Stroke::new(1.1, fg),
+                egui::StrokeKind::Inside,
+            );
+            for dx in [-4.8_f32, -2.4, 0.0, 2.4, 4.8] {
+                p.rect_filled(
+                    Rect::from_center_size(Pos2::new(c.x + dx, outer.bottom() - 2.3), Vec2::splat(1.5)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
             }
         }
         VectorIcon::RotateLeft => {
-            p.circle_stroke(c, 5.5, stroke);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 6.0, c.y - 2.0),
-                    Pos2::new(c.x - 2.0, c.y - 6.0),
-                    Pos2::new(c.x - 1.5, c.y - 1.5),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
+            // Open ~270 deg CCW arc with arrowhead and center square
+            let r = 6.0_f32;
+            let steps = 16;
+            let start_ang = 0.0_f32;
+            let end_ang = -std::f32::consts::PI * 1.4;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = start_ang + (end_ang - start_ang) * t;
+                    Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, stroke));
+            let tip = Pos2::new(c.x + r * end_ang.cos(), c.y + r * end_ang.sin());
+            p.line_segment([tip, Pos2::new(tip.x - 0.5, tip.y - 3.5)], stroke);
+            p.line_segment([tip, Pos2::new(tip.x + 3.5, tip.y - 0.5)], stroke);
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(3.5)),
+                CornerRadius::same(1),
+                Stroke::new(1.2, fg),
+                egui::StrokeKind::Inside,
+            );
         }
         VectorIcon::RotateRight => {
-            p.circle_stroke(c, 5.5, stroke);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + 6.0, c.y - 2.0),
-                    Pos2::new(c.x + 2.0, c.y - 6.0),
-                    Pos2::new(c.x + 1.5, c.y - 1.5),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
+            // Open ~270 deg CW arc with arrowhead and center square
+            let r = 6.0_f32;
+            let steps = 16;
+            let start_ang = std::f32::consts::PI;
+            let end_ang = std::f32::consts::PI * 2.4;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = start_ang + (end_ang - start_ang) * t;
+                    Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, stroke));
+            let tip = Pos2::new(c.x + r * end_ang.cos(), c.y + r * end_ang.sin());
+            p.line_segment([tip, Pos2::new(tip.x + 0.5, tip.y - 3.5)], stroke);
+            p.line_segment([tip, Pos2::new(tip.x - 3.5, tip.y - 0.5)], stroke);
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(3.5)),
+                CornerRadius::same(1),
+                Stroke::new(1.2, fg),
+                egui::StrokeKind::Inside,
+            );
+        }
+        VectorIcon::Fit => {
+            // Diagonal double-headed expand/fit arrow
+            let bl = Pos2::new(c.x - 4.8, c.y + 4.8);
+            let tr = Pos2::new(c.x + 4.8, c.y - 4.8);
+            p.line_segment([bl, tr], stroke);
+            p.line_segment([bl, Pos2::new(bl.x + 4.2, bl.y)], stroke);
+            p.line_segment([bl, Pos2::new(bl.x, bl.y - 4.2)], stroke);
+            p.line_segment([tr, Pos2::new(tr.x - 4.2, tr.y)], stroke);
+            p.line_segment([tr, Pos2::new(tr.x, tr.y + 4.2)], stroke);
         }
         VectorIcon::Copy => {
-            let r1 = Rect::from_min_size(Pos2::new(c.x - 5.5, c.y - 5.5), Vec2::new(7.5, 8.5));
-            let r2 = Rect::from_min_size(Pos2::new(c.x - 2.0, c.y - 2.5), Vec2::new(7.5, 8.5));
-            p.rect_stroke(r1, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
-            p.rect_filled(r2, CornerRadius::same(1), bg);
-            p.rect_stroke(r2, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            // Two overlapping rounded rectangles
+            let back = Rect::from_center_size(Pos2::new(c.x - 1.8, c.y + 1.5), Vec2::new(7.5, 9.5));
+            let front = Rect::from_center_size(Pos2::new(c.x + 1.8, c.y - 1.5), Vec2::new(7.5, 9.5));
+            p.rect_stroke(back, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            p.rect_filled(front, CornerRadius::same(2), bg);
+            p.rect_stroke(front, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
         }
         VectorIcon::Trash => {
-            let lid = Rect::from_center_size(Pos2::new(c.x, c.y - 4.5), Vec2::new(11.0, 2.0));
-            let body = Rect::from_center_size(Pos2::new(c.x, c.y + 1.5), Vec2::new(8.5, 9.5));
-            p.rect_filled(lid, CornerRadius::same(1), fg);
-            p.rect_stroke(body, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            // Lid + handle + tapered bin + two vertical bars
+            p.line_segment(
+                [Pos2::new(c.x - 6.0, c.y - 3.5), Pos2::new(c.x + 6.0, c.y - 3.5)],
+                stroke,
+            );
+            p.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x, c.y - 5.2), Vec2::new(4.0, 2.2)),
+                CornerRadius::same(1),
+                Stroke::new(1.2, fg),
+                egui::StrokeKind::Inside,
+            );
+            let body = vec![
+                Pos2::new(c.x - 4.5, c.y - 3.5),
+                Pos2::new(c.x + 4.5, c.y - 3.5),
+                Pos2::new(c.x + 3.5, c.y + 5.5),
+                Pos2::new(c.x - 3.5, c.y + 5.5),
+            ];
+            p.add(egui::Shape::closed_line(body, stroke));
+            p.line_segment(
+                [Pos2::new(c.x - 1.5, c.y - 1.2), Pos2::new(c.x - 1.3, c.y + 3.3)],
+                Stroke::new(1.3, fg),
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 1.5, c.y - 1.2), Pos2::new(c.x + 1.3, c.y + 3.3)],
+                Stroke::new(1.3, fg),
+            );
         }
         VectorIcon::Settings => {
             p.circle_stroke(c, 4.5, stroke);
@@ -741,13 +907,63 @@ fn icon_btn(
                 fg,
             );
         }
+        VectorIcon::Volume => {
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 4.0, c.y), Vec2::new(3.0, 4.5)),
+                CornerRadius::same(1),
+                fg,
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.0, c.y - 2.2),
+                    Pos2::new(c.x + 0.5, c.y - 5.0),
+                    Pos2::new(c.x + 0.5, c.y + 5.0),
+                    Pos2::new(c.x - 3.0, c.y + 2.2),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            p.line_segment(
+                [Pos2::new(c.x + 2.8, c.y - 2.5), Pos2::new(c.x + 2.8, c.y + 2.5)],
+                Stroke::new(1.3, fg),
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 5.0, c.y - 4.2), Pos2::new(c.x + 5.0, c.y + 4.2)],
+                Stroke::new(1.3, fg),
+            );
+        }
+        VectorIcon::Muted => {
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 4.0, c.y), Vec2::new(3.0, 4.5)),
+                CornerRadius::same(1),
+                fg,
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.0, c.y - 2.2),
+                    Pos2::new(c.x + 0.5, c.y - 5.0),
+                    Pos2::new(c.x + 0.5, c.y + 5.0),
+                    Pos2::new(c.x - 3.0, c.y + 2.2),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            p.line_segment(
+                [Pos2::new(c.x + 2.5, c.y - 2.5), Pos2::new(c.x + 6.0, c.y + 2.5)],
+                Stroke::new(1.4, Color32::from_rgb(255, 120, 120)),
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 6.0, c.y - 2.5), Pos2::new(c.x + 2.5, c.y + 2.5)],
+                Stroke::new(1.4, Color32::from_rgb(255, 120, 120)),
+            );
+        }
     }
 
     resp.on_hover_text(tooltip)
 }
 
 fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = Button::new(RichText::new(label).size(13.0).color(Color32::from_gray(235)))
+    let btn = egui::Button::new(RichText::new(label).size(13.0).color(Color32::from_gray(235)))
         .fill(Color32::TRANSPARENT)
         .min_size(egui::vec2(220.0, 26.0))
         .corner_radius(CornerRadius::same(5));
@@ -755,7 +971,7 @@ fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 fn menu_button_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = Button::new(
+    let btn = egui::Button::new(
         RichText::new(label)
             .size(13.0)
             .color(Color32::from_rgb(255, 120, 120)),

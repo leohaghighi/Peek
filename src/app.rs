@@ -14,7 +14,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::cache::{CacheEntry, ThreeSlotCache};
 use crate::config::AppConfig;
 use crate::decoder::raster::{rotate_rgba8, save_rotated_image};
-use crate::decoder::video::{delete_internal_ffmpeg, is_video_file, verify_ffmpeg, VideoSession};
+use crate::decoder::video::{delete_internal_ffmpeg, extract_video_frame_at_size, is_video_file, verify_ffmpeg, VideoSession};
 use crate::decoder::{DecodeError, DecodedImage, DecoderPool, ThumbnailData};
 use crate::directory::{scan_directory, DirectoryListing};
 use crate::platform::{apply_win11_style, locate_in_explorer, open_with_dialog};
@@ -48,6 +48,8 @@ pub struct App {
     video_session: Option<VideoSession>,
     video_initialized_size: bool,
     video_pts: f64,
+    scrub_was_paused: Option<bool>,
+    last_scrub_spawn: Instant,
 
     initial_path: Option<PathBuf>,
     files: Vec<PathBuf>,
@@ -102,6 +104,8 @@ impl App {
             video_session: None,
             video_initialized_size: false,
             video_pts: 0.0,
+            scrub_was_paused: None,
+            last_scrub_spawn: Instant::now() - Duration::from_secs(1),
             initial_path,
             files: Vec::new(),
             current_index: 0,
@@ -131,15 +135,25 @@ impl App {
         }
         self.video_initialized_size = false;
         self.video_pts = 0.0;
+        self.scrub_was_paused = None;
     }
 
-    fn start_current_media(&mut self, path: PathBuf, generation: u64, start_secs: f64) {
+    fn start_current_media(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        start_secs: f64,
+        start_paused: bool,
+    ) {
         self.stop_video();
         let custom_ff = self.config.custom_ffmpeg_path.clone();
         if is_video_file(&path) {
             match VideoSession::start(
                 path,
                 start_secs,
+                start_paused,
+                self.config.video_volume,
+                self.config.video_muted,
                 generation,
                 custom_ff.as_deref(),
                 self.proxy.clone(),
@@ -177,7 +191,7 @@ impl App {
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
         self.update_viewport_inset();
-        self.start_current_media(path.clone(), generation, 0.0);
+        self.start_current_media(path.clone(), generation, 0.0, false);
 
         if let Some(window) = &self.window {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
@@ -245,7 +259,7 @@ impl App {
         self.active_generation = generation;
         self.update_viewport_inset();
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
-            self.start_current_media(curr.clone(), generation, 0.0);
+            self.start_current_media(curr.clone(), generation, 0.0, false);
             if let Some(window) = &self.window {
                 let name = curr.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
                 window.set_title(&format!("{name} — Peek"));
@@ -284,12 +298,12 @@ impl App {
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
             if is_video_file(&curr) {
                 self.cache.current = None;
-                self.start_current_media(curr, generation, 0.0);
+                self.start_current_media(curr, generation, 0.0, false);
             } else if let Some(entry) = &self.cache.current {
                 self.viewport
                     .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
             } else {
-                self.start_current_media(curr, generation, 0.0);
+                self.start_current_media(curr, generation, 0.0, false);
             }
         }
 
@@ -514,7 +528,7 @@ impl App {
                 self.viewport
                     .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
             } else {
-                self.start_current_media(curr.clone(), generation, 0.0);
+                self.start_current_media(curr.clone(), generation, 0.0, false);
             }
 
             if let Some(window) = &self.window {
@@ -546,16 +560,107 @@ impl App {
         }
     }
 
+    fn scrub_video(&mut self, secs: f64) {
+        if self.scrub_was_paused.is_none() {
+            let was_paused = self
+                .video_session
+                .as_ref()
+                .is_some_and(VideoSession::is_paused);
+            self.scrub_was_paused = Some(was_paused);
+            if let Some(session) = &self.video_session {
+                session.set_paused(true);
+            }
+        }
+        self.video_pts = secs;
+
+        if self.last_scrub_spawn.elapsed() < Duration::from_millis(65) {
+            return;
+        }
+        self.last_scrub_spawn = Instant::now();
+
+        let Some(curr) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        if !is_video_file(&curr) {
+            return;
+        }
+        let (w, h) = self
+            .cache
+            .current
+            .as_ref()
+            .map(|e| (e.gpu_image.width, e.gpu_image.height))
+            .unwrap_or((1280, 720));
+        let generation = self.active_generation;
+        let custom_ff = self.config.custom_ffmpeg_path.clone();
+        let proxy = self.proxy.clone();
+
+        rayon::spawn(move || {
+            if let Ok((fw, fh, rgba)) =
+                extract_video_frame_at_size(&curr, secs, w, h, custom_ff.as_deref())
+            {
+                let _ = proxy.send_event(AppEvent::VideoFrame(DecodedImage {
+                    path: curr,
+                    width: fw,
+                    height: fh,
+                    rgba8: std::sync::Arc::new(rgba),
+                    generation,
+                    pts_secs: secs,
+                }));
+            }
+        });
+    }
+
     fn seek_video(&mut self, secs: f64) {
+        let was_paused = self.scrub_was_paused.take().unwrap_or_else(|| {
+            self.video_session
+                .as_ref()
+                .is_some_and(VideoSession::is_paused)
+        });
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
             if is_video_file(&curr) {
                 let generation = self.decoder.next_generation();
                 self.active_generation = generation;
-                self.start_current_media(curr, generation, secs);
+                self.start_current_media(curr, generation, secs, was_paused);
                 self.video_pts = secs;
                 self.video_initialized_size = true;
             }
         }
+    }
+
+    fn step_video_frame(&mut self, forward: bool) {
+        let Some((fps, dur)) = self.video_session.as_ref().map(|s| (s.fps, s.duration_secs)) else {
+            return;
+        };
+        if let Some(session) = &self.video_session {
+            session.set_paused(true);
+        }
+        self.scrub_was_paused = Some(true);
+        let step = 1.0 / fps.max(1.0);
+        let target = if forward {
+            (self.video_pts + step).min(dur.max(0.0))
+        } else {
+            (self.video_pts - step).max(0.0)
+        };
+        self.seek_video(target);
+    }
+
+    fn toggle_video_mute(&mut self) {
+        self.config.video_muted = !self.config.video_muted;
+        if let Some(session) = &self.video_session {
+            session.set_volume(self.config.video_volume, self.config.video_muted);
+        }
+        self.config.save();
+    }
+
+    fn set_video_volume(&mut self, vol: f32) {
+        self.config.video_volume = vol.clamp(0.0, 1.0);
+        if self.config.video_volume > 0.001 {
+            self.config.video_muted = false;
+        }
+        if let Some(session) = &self.video_session {
+            session.set_volume(self.config.video_volume, self.config.video_muted);
+        }
+        self.config.save();
     }
 
     fn browse_custom_ffmpeg(&mut self) {
@@ -594,7 +699,10 @@ impl App {
                     self.context_menu_pos = None;
                     self.toggle_video_pause();
                 }
+                HudAction::ScrubVideo(secs) => self.scrub_video(secs),
                 HudAction::SeekVideo(secs) => self.seek_video(secs),
+                HudAction::ToggleMute => self.toggle_video_mute(),
+                HudAction::VolumeChanged(vol) => self.set_video_volume(vol),
                 HudAction::RotateLeft => {
                     self.context_menu_pos = None;
                     self.rotate_current(false);
@@ -928,7 +1036,12 @@ impl ApplicationHandler<AppEvent> for App {
 
             WindowEvent::MouseWheel { delta, .. } => {
                 self.touch_hud();
-                if consumed_by_egui {
+                if consumed_by_egui
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.egui_ctx.is_pointer_over_area())
+                {
                     return;
                 }
                 let scroll_y = match delta {
@@ -936,7 +1049,8 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 40.0,
                 };
                 if scroll_y.abs() > 0.001 {
-                    let factor = 1.15_f32.powf(scroll_y);
+                    let base = 1.0 + 0.15 * self.config.scroll_zoom_speed;
+                    let factor = base.powf(scroll_y);
                     self.viewport.zoom_at_cursor(factor, self.cursor_pos);
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -966,6 +1080,9 @@ impl ApplicationHandler<AppEvent> for App {
                             }
                         }
                         KeyCode::Space => self.toggle_video_pause(),
+                        KeyCode::Period => self.step_video_frame(true),
+                        KeyCode::Comma => self.step_video_frame(false),
+                        KeyCode::KeyM => self.toggle_video_mute(),
                         KeyCode::Tab => {
                             self.toggle_carousel();
                             if let Some(w) = &self.window {

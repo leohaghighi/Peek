@@ -5,6 +5,10 @@ pub struct AppConfig {
     pub carousel_open: bool,
     pub ui_scale: f32,
     pub hud_hide_delay_secs: f32,
+    pub scroll_zoom_speed: f32,
+    pub strip_scroll_speed: f32,
+    pub video_volume: f32,
+    pub video_muted: bool,
     pub images_only: bool,
     pub crop_thumbnails: bool,
     pub fit_above_ui: bool,
@@ -18,6 +22,10 @@ impl Default for AppConfig {
             carousel_open: false,
             ui_scale: 1.0,
             hud_hide_delay_secs: 3.0,
+            scroll_zoom_speed: 1.0,
+            strip_scroll_speed: 1.5,
+            video_volume: 1.0,
+            video_muted: false,
             images_only: false,
             crop_thumbnails: true,
             fit_above_ui: false,
@@ -60,6 +68,22 @@ impl AppConfig {
                         cfg.hud_hide_delay_secs = val.clamp(0.5, 15.0);
                     }
                 }
+                "scroll_zoom_speed" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        cfg.scroll_zoom_speed = val.clamp(0.25, 3.0);
+                    }
+                }
+                "strip_scroll_speed" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        cfg.strip_scroll_speed = val.clamp(0.5, 5.0);
+                    }
+                }
+                "video_volume" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        cfg.video_volume = val.clamp(0.0, 1.0);
+                    }
+                }
+                "video_muted" => cfg.video_muted = v == "true",
                 "images_only" => cfg.images_only = v == "true",
                 "crop_thumbnails" => cfg.crop_thumbnails = v == "true",
                 "fit_above_ui" => cfg.fit_above_ui = v == "true",
@@ -87,6 +111,10 @@ impl AppConfig {
             "carousel_open={}
 ui_scale={:.2}
 hud_hide_delay_secs={:.1}
+scroll_zoom_speed={:.2}
+strip_scroll_speed={:.2}
+video_volume={:.2}
+video_muted={}
 images_only={}
 crop_thumbnails={}
 fit_above_ui={}
@@ -96,6 +124,10 @@ auto_check_updates={}
             self.carousel_open,
             self.ui_scale,
             self.hud_hide_delay_secs,
+            self.scroll_zoom_speed,
+            self.strip_scroll_speed,
+            self.video_volume,
+            self.video_muted,
             self.images_only,
             self.crop_thumbnails,
             self.fit_above_ui,
