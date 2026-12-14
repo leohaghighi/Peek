@@ -7,20 +7,21 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::cache::{CacheEntry, ThreeSlotCache};
+use crate::config::AppConfig;
 use crate::decoder::raster::{rotate_rgba8, save_rotated_image};
-use crate::decoder::video::{is_video_file, VideoSession};
+use crate::decoder::video::{delete_internal_ffmpeg, is_video_file, verify_ffmpeg, VideoSession};
 use crate::decoder::{DecodeError, DecodedImage, DecoderPool, ThumbnailData};
 use crate::directory::{scan_directory, DirectoryListing};
-use crate::platform::{apply_dark_titlebar, open_with_dialog};
+use crate::platform::{apply_win11_style, locate_in_explorer, open_with_dialog};
 use crate::renderer::{HudAction, HudInfo, Renderer};
+use crate::updater::{check_github_updates_async, download_ffmpeg_async};
 use crate::viewport::{Viewport, ZoomMode};
 
-const HUD_AUTO_HIDE_SECS: u64 = 3;
 const TOAST_DURATION_SECS: u64 = 2;
 
 #[derive(Debug)]
@@ -31,6 +32,7 @@ pub enum AppEvent {
     DecodeFailed(DecodeError),
     DirectoryScanned(DirectoryListing),
     Toast(String),
+    SettingsStatus(String),
 }
 
 pub struct App {
@@ -40,8 +42,11 @@ pub struct App {
     decoder: DecoderPool,
     cache: ThreeSlotCache,
     viewport: Viewport,
+    config: AppConfig,
+
     video_session: Option<VideoSession>,
     video_initialized_size: bool,
+    video_pts: f64,
 
     initial_path: Option<PathBuf>,
     files: Vec<PathBuf>,
@@ -52,8 +57,9 @@ pub struct App {
 
     thumbnails: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashSet<PathBuf>,
-    carousel_open: bool,
-    save_tx: Sender<(PathBuf, u32, u32, Arc<Vec<u8>>)>, 
+    settings_open: bool,
+    settings_status: Option<String>,
+    save_tx: Sender<(PathBuf, u32, u32, Arc<Vec<u8>>)>,
 
     cursor_pos: [f32; 2],
     modifiers: ModifiersState,
@@ -64,32 +70,10 @@ pub struct App {
     context_menu_pos: Option<[f32; 2]>,
 }
 
-fn config_file_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Peek").join("state.ini"))
-}
-
-fn load_carousel_pref() -> bool {
-    let Some(path) = config_file_path() else {
-        return false;
-    };
-    std::fs::read_to_string(path)
-        .map(|s| s.contains("carousel_open=true"))
-        .unwrap_or(false)
-}
-
-fn save_carousel_pref(open: bool) {
-    if let Some(path) = config_file_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, format!("carousel_open={open}
-"));
-    }
-}
-
 impl App {
     pub fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
         let decoder = DecoderPool::new(proxy.clone());
+        let config = AppConfig::load();
         let (save_tx, save_rx) = mpsc::channel::<(PathBuf, u32, u32, Arc<Vec<u8>>)>();
         let save_proxy = proxy.clone();
         std::thread::spawn(move || {
@@ -109,8 +93,10 @@ impl App {
             decoder,
             cache: ThreeSlotCache::new(),
             viewport: Viewport::new(),
+            config,
             video_session: None,
             video_initialized_size: false,
+            video_pts: 0.0,
             initial_path,
             files: Vec::new(),
             current_index: 0,
@@ -119,7 +105,8 @@ impl App {
             toast: None,
             thumbnails: HashMap::new(),
             thumb_requested: HashSet::new(),
-            carousel_open: load_carousel_pref(),
+            settings_open: false,
+            settings_status: None,
             save_tx,
             cursor_pos: [0.0, 0.0],
             modifiers: ModifiersState::empty(),
@@ -136,12 +123,20 @@ impl App {
             session.stop();
         }
         self.video_initialized_size = false;
+        self.video_pts = 0.0;
     }
 
-    fn start_current_media(&mut self, path: PathBuf, generation: u64) {
+    fn start_current_media(&mut self, path: PathBuf, generation: u64, start_secs: f64) {
         self.stop_video();
+        let custom_ff = self.config.custom_ffmpeg_path.clone();
         if is_video_file(&path) {
-            match VideoSession::start(path, generation, self.proxy.clone()) {
+            match VideoSession::start(
+                path,
+                start_secs,
+                generation,
+                custom_ff.as_deref(),
+                self.proxy.clone(),
+            ) {
                 Ok(session) => {
                     self.video_session = Some(session);
                 }
@@ -150,7 +145,8 @@ impl App {
                 }
             }
         } else {
-            self.decoder.request_decode(path, generation, false);
+            self.decoder
+                .request_decode(path, generation, false, custom_ff);
         }
     }
 
@@ -173,7 +169,7 @@ impl App {
 
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
-        self.start_current_media(path.clone(), generation);
+        self.start_current_media(path.clone(), generation, 0.0);
 
         if let Some(window) = &self.window {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
@@ -182,8 +178,22 @@ impl App {
         }
 
         let proxy = self.proxy.clone();
+        let images_only = self.config.images_only;
         rayon::spawn(move || {
-            if let Some(listing) = scan_directory(&path) {
+            if let Some(listing) = scan_directory(&path, images_only) {
+                let _ = proxy.send_event(AppEvent::DirectoryScanned(listing));
+            }
+        });
+    }
+
+    fn rescan_directory(&mut self) {
+        let Some(curr) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        let images_only = self.config.images_only;
+        rayon::spawn(move || {
+            if let Some(listing) = scan_directory(&curr, images_only) {
                 let _ = proxy.send_event(AppEvent::DirectoryScanned(listing));
             }
         });
@@ -226,7 +236,7 @@ impl App {
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
-            self.start_current_media(curr.clone(), generation);
+            self.start_current_media(curr.clone(), generation, 0.0);
             if let Some(window) = &self.window {
                 let name = curr.file_name().and_then(|n| n.to_str()).unwrap_or("Peek");
                 window.set_title(&format!("{name} — Peek"));
@@ -234,7 +244,7 @@ impl App {
             }
         }
         self.prefetch_neighbors(generation);
-        if self.carousel_open {
+        if self.config.carousel_open {
             self.request_carousel_thumbnails();
         }
     }
@@ -264,17 +274,17 @@ impl App {
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
             if is_video_file(&curr) {
                 self.cache.current = None;
-                self.start_current_media(curr, generation);
+                self.start_current_media(curr, generation, 0.0);
             } else if let Some(entry) = &self.cache.current {
                 self.viewport
                     .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
             } else {
-                self.start_current_media(curr, generation);
+                self.start_current_media(curr, generation, 0.0);
             }
         }
 
         self.prefetch_neighbors(generation);
-        if self.carousel_open {
+        if self.config.carousel_open {
             self.request_carousel_thumbnails();
         }
 
@@ -290,16 +300,17 @@ impl App {
     }
 
     fn prefetch_neighbors(&self, generation: u64) {
+        let custom_ff = self.config.custom_ffmpeg_path.clone();
         if let Some(next) = self.next_path() {
             if !self.cache.contains(next) && !is_video_file(next) {
                 self.decoder
-                    .request_decode(next.to_path_buf(), generation, true);
+                    .request_decode(next.to_path_buf(), generation, true, custom_ff.clone());
             }
         }
         if let Some(prev) = self.prev_path() {
             if !self.cache.contains(prev) && !is_video_file(prev) {
                 self.decoder
-                    .request_decode(prev.to_path_buf(), generation, true);
+                    .request_decode(prev.to_path_buf(), generation, true, custom_ff);
             }
         }
     }
@@ -310,6 +321,7 @@ impl App {
         }
         let start = self.current_index.saturating_sub(6);
         let end = (self.current_index + 6).min(self.files.len() - 1);
+        let custom_ff = self.config.custom_ffmpeg_path.clone();
         for path in &self.files[start..=end] {
             if self.thumbnails.contains_key(path) || !self.thumb_requested.insert(path.clone()) {
                 continue;
@@ -319,7 +331,7 @@ impl App {
                     entry.gpu_image.width,
                     entry.gpu_image.height,
                     &entry.rgba8,
-                    140,
+                    128,
                     96,
                 );
                 if let Some(renderer) = &self.renderer {
@@ -336,7 +348,8 @@ impl App {
                     continue;
                 }
             }
-            self.decoder.request_thumbnail(path.clone());
+            self.decoder
+                .request_thumbnail(path.clone(), custom_ff.clone());
         }
     }
 
@@ -376,10 +389,9 @@ impl App {
 
         let _ = self.save_tx.send((save_path, new_w, new_h, save_pixels));
 
-        if self.carousel_open {
+        if self.config.carousel_open {
             self.request_carousel_thumbnails();
         }
-
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -458,7 +470,7 @@ impl App {
                 self.viewport
                     .set_image_size(entry.gpu_image.width, entry.gpu_image.height);
             } else {
-                self.start_current_media(curr.clone(), generation);
+                self.start_current_media(curr.clone(), generation, 0.0);
             }
 
             if let Some(window) = &self.window {
@@ -468,23 +480,16 @@ impl App {
         }
 
         self.prefetch_neighbors(generation);
-        if self.carousel_open {
+        if self.config.carousel_open {
             self.request_carousel_thumbnails();
         }
         self.show_toast("Moved to Recycle Bin");
     }
 
-    fn open_with_current(&mut self) {
-        self.context_menu_pos = None;
-        if let Some(path) = self.current_path() {
-            open_with_dialog(path);
-        }
-    }
-
     fn toggle_carousel(&mut self) {
-        self.carousel_open = !self.carousel_open;
-        save_carousel_pref(self.carousel_open);
-        if self.carousel_open {
+        self.config.carousel_open = !self.config.carousel_open;
+        self.config.save();
+        if self.config.carousel_open {
             self.request_carousel_thumbnails();
         }
     }
@@ -496,34 +501,107 @@ impl App {
         }
     }
 
-    fn handle_hud_action(&mut self, action: HudAction) {
-        match action {
-            HudAction::Prev => self.step(false),
-            HudAction::Next => self.step(true),
-            HudAction::SelectIndex(idx) => self.jump_to(idx),
-            HudAction::ToggleCarousel => self.toggle_carousel(),
-            HudAction::ToggleVideoPause => {
-                self.context_menu_pos = None;
-                self.toggle_video_pause();
+    fn seek_video(&mut self, secs: f64) {
+        if let Some(curr) = self.current_path().map(Path::to_path_buf) {
+            if is_video_file(&curr) {
+                let generation = self.decoder.next_generation();
+                self.active_generation = generation;
+                self.start_current_media(curr, generation, secs);
+                self.video_initialized_size = true;
             }
-            HudAction::RotateLeft => {
-                self.context_menu_pos = None;
-                self.rotate_current(false);
+        }
+    }
+
+    fn browse_custom_ffmpeg(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("FFmpeg Executable", &["exe"])
+            .set_title("Select ffmpeg.exe")
+            .pick_file();
+
+        if let Some(path) = picked {
+            if verify_ffmpeg(&path) {
+                self.config.custom_ffmpeg_path = Some(path.to_string_lossy().to_string());
+                self.config.save();
+                delete_internal_ffmpeg();
+                self.settings_status =
+                    Some("Custom FFmpeg verified & internal FFmpeg removed.".to_string());
+            } else {
+                self.settings_status = Some("Selected file is not a valid FFmpeg binary.".to_string());
             }
-            HudAction::RotateRight => {
-                self.context_menu_pos = None;
-                self.rotate_current(true);
+        }
+    }
+
+    fn handle_hud_actions(&mut self, actions: Vec<HudAction>) {
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                HudAction::Prev => self.step(false),
+                HudAction::Next => self.step(true),
+                HudAction::SelectIndex(idx) => self.jump_to(idx),
+                HudAction::ToggleCarousel => self.toggle_carousel(),
+                HudAction::ToggleVideoPause => {
+                    self.context_menu_pos = None;
+                    self.toggle_video_pause();
+                }
+                HudAction::SeekVideo(secs) => self.seek_video(secs),
+                HudAction::RotateLeft => {
+                    self.context_menu_pos = None;
+                    self.rotate_current(false);
+                }
+                HudAction::RotateRight => {
+                    self.context_menu_pos = None;
+                    self.rotate_current(true);
+                }
+                HudAction::ToggleFit => {
+                    self.context_menu_pos = None;
+                    self.viewport.toggle_fit_or_actual();
+                }
+                HudAction::Copy => {
+                    self.context_menu_pos = None;
+                    self.copy_current_to_clipboard();
+                }
+                HudAction::Delete => self.delete_current_to_recycle_bin(),
+                HudAction::OpenWith => {
+                    self.context_menu_pos = None;
+                    if let Some(path) = self.current_path() {
+                        open_with_dialog(path);
+                    }
+                }
+                HudAction::LocateInExplorer => {
+                    self.context_menu_pos = None;
+                    if let Some(path) = self.current_path() {
+                        locate_in_explorer(path);
+                    }
+                }
+                HudAction::OpenSettings => {
+                    self.context_menu_pos = None;
+                    self.settings_open = true;
+                }
+                HudAction::CloseSettings => {
+                    self.settings_open = false;
+                }
+                HudAction::ConfigChanged => {
+                    self.config.save();
+                    self.rescan_directory();
+                }
+                HudAction::BrowseFfmpeg => self.browse_custom_ffmpeg(),
+                HudAction::ClearCustomFfmpeg => {
+                    self.config.custom_ffmpeg_path = None;
+                    self.config.save();
+                    self.settings_status = Some("Reset to built-in/AppData FFmpeg.".to_string());
+                }
+                HudAction::DownloadFfmpeg => {
+                    download_ffmpeg_async(self.proxy.clone());
+                }
+                HudAction::CheckUpdates => {
+                    check_github_updates_async(self.proxy.clone(), false);
+                }
             }
-            HudAction::ToggleFit => {
-                self.context_menu_pos = None;
-                self.viewport.toggle_fit_or_actual();
-            }
-            HudAction::Copy => {
-                self.context_menu_pos = None;
-                self.copy_current_to_clipboard();
-            }
-            HudAction::Delete => self.delete_current_to_recycle_bin(),
-            HudAction::OpenWith => self.open_with_current(),
+        }
+        if let Some(renderer) = &self.renderer {
+            renderer.egui_ctx.request_repaint();
         }
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -550,9 +628,9 @@ impl ApplicationHandler<AppEvent> for App {
                 .create_window(attrs)
                 .expect("Failed to create window"),
         );
-        apply_dark_titlebar(&window);
+        apply_win11_style(&window);
 
-        let renderer = Renderer::new(Arc::clone(&window));
+        let renderer = Renderer::new(Arc::clone(&window), self.config.ui_scale);
         let size = window.inner_size();
         self.viewport.set_viewport_size(size.width, size.height);
 
@@ -561,6 +639,26 @@ impl ApplicationHandler<AppEvent> for App {
 
         if let Some(path) = self.initial_path.take() {
             self.open_path(path);
+        }
+        if self.config.auto_check_updates {
+            check_github_updates_async(self.proxy.clone(), true);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let delay = Duration::from_secs_f32(self.config.hud_hide_delay_secs);
+        let elapsed = self.last_activity.elapsed();
+
+        if elapsed < delay && !self.config.carousel_open && !self.settings_open {
+            let wake_at = Instant::now() + (delay - elapsed) + Duration::from_millis(50);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            if elapsed >= delay && elapsed < delay + Duration::from_millis(200) {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
         }
     }
 
@@ -604,6 +702,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if frame.generation != self.active_generation {
                     return;
                 }
+                self.video_pts = frame.pts_secs;
                 if let Some(renderer) = &self.renderer {
                     let gpu_img = renderer.upload_rgba8(frame.width, frame.height, &frame.rgba8);
                     if !self.video_initialized_size {
@@ -633,7 +732,7 @@ impl ApplicationHandler<AppEvent> for App {
                         egui::TextureOptions::LINEAR,
                     );
                     self.thumbnails.insert(thumb.path, handle);
-                    if self.carousel_open {
+                    if self.config.carousel_open {
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
@@ -652,7 +751,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.files = listing.files;
                 self.current_index = listing.current_index;
                 self.prefetch_neighbors(self.active_generation);
-                if self.carousel_open {
+                if self.config.carousel_open {
                     self.request_carousel_thumbnails();
                 }
                 if let Some(w) = &self.window {
@@ -661,6 +760,12 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::Toast(msg) => {
                 self.show_toast(msg);
+            }
+            AppEvent::SettingsStatus(msg) => {
+                self.settings_status = Some(msg);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
         }
     }
@@ -725,7 +830,7 @@ impl ApplicationHandler<AppEvent> for App {
                 match (button, state) {
                     (MouseButton::Right, ElementState::Pressed) => {
                         if let Some(w) = &self.window {
-                            let scale = w.scale_factor() as f32;
+                            let scale = w.scale_factor() as f32 * self.config.ui_scale;
                             self.context_menu_pos =
                                 Some([self.cursor_pos[0] / scale, self.cursor_pos[1] / scale]);
                             self.dragging = false;
@@ -787,9 +892,11 @@ impl ApplicationHandler<AppEvent> for App {
                         KeyCode::Escape => {
                             if self.context_menu_pos.is_some() {
                                 self.context_menu_pos = None;
-                            } else if self.carousel_open {
-                                self.carousel_open = false;
-                                save_carousel_pref(false);
+                            } else if self.settings_open {
+                                self.settings_open = false;
+                            } else if self.config.carousel_open {
+                                self.config.carousel_open = false;
+                                self.config.save();
                             } else {
                                 self.stop_video();
                                 event_loop.exit();
@@ -834,60 +941,68 @@ impl ApplicationHandler<AppEvent> for App {
                     .video_session
                     .as_ref()
                     .is_some_and(VideoSession::is_paused);
+                let video_duration = self
+                    .video_session
+                    .as_ref()
+                    .map(|s| s.duration_secs)
+                    .unwrap_or(0.0);
 
                 let filename = self
                     .files
                     .get(self.current_index)
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .to_string();
 
                 let status = if let Some(err) = &self.error_message {
-                    Some(err.as_str())
+                    Some(err.clone())
                 } else if self.files.is_empty() {
-                    Some("Drop an image or video here, or open a file with Peek")
+                    Some("Drop an image or video here, or open a file with Peek".to_string())
                 } else {
                     None
                 };
 
                 let toast_message = self.toast.as_ref().and_then(|(msg, ts)| {
                     if ts.elapsed() < Duration::from_secs(TOAST_DURATION_SECS) {
-                        Some(msg.as_str())
+                        Some(msg.clone())
                     } else {
                         None
                     }
                 });
 
-                let hud_visible =
-                    self.last_activity.elapsed() < Duration::from_secs(HUD_AUTO_HIDE_SECS);
+                let delay = Duration::from_secs_f32(self.config.hud_hide_delay_secs);
+                let hud_visible = self.last_activity.elapsed() < delay;
                 let gpu_img = self.cache.current.as_ref().map(|e| &e.gpu_image);
 
-                let hud_info = HudInfo {
-                    filename,
+                let mut hud_info = HudInfo {
+                    filename: &filename,
                     resolution: gpu_img.map(|g| (g.width, g.height)),
                     zoom_percent: self.viewport.zoom * 100.0,
                     is_actual_pixels: self.viewport.mode == ZoomMode::ActualPixels,
                     is_video: current_is_video,
                     is_video_paused,
+                    video_pts: self.video_pts,
+                    video_duration,
                     index: self.current_index,
                     files: &self.files,
                     thumbnails: &self.thumbnails,
-                    carousel_open: self.carousel_open,
-                    status_message: status,
-                    toast_message,
+                    config: &mut self.config,
+                    settings_open: self.settings_open,
+                    settings_status: self.settings_status.as_deref(),
+                    status_message: status.as_deref(),
+                    toast_message: toast_message.as_deref(),
                     visible: hud_visible,
                     context_menu_pos: self.context_menu_pos,
                 };
 
-                let action = if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
-                    renderer.render(window, &self.viewport, gpu_img, &hud_info)
+                let actions = if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
+                    renderer.render(window, &self.viewport, gpu_img, &mut hud_info)
                 } else {
-                    None
+                    Vec::new()
                 };
 
-                if let Some(act) = action {
-                    self.handle_hud_action(act);
-                }
+                self.handle_hud_actions(actions);
             }
 
             _ => {}

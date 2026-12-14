@@ -41,7 +41,6 @@ pub fn decode_raster(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, rgba8))
 }
 
-/// Rotates an RGBA8 buffer 90 degrees clockwise (cw = true) or counter-clockwise (cw = false).
 pub fn rotate_rgba8(width: u32, height: u32, rgba8: &[u8], cw: bool) -> (u32, u32, Vec<u8>) {
     let Some(img) = RgbaImage::from_raw(width, height, rgba8.to_vec()) else {
         return (width, height, rgba8.to_vec());
@@ -55,7 +54,6 @@ pub fn rotate_rgba8(width: u32, height: u32, rgba8: &[u8], cw: bool) -> (u32, u3
     (rw, rh, rotated.into_raw())
 }
 
-/// Saves an RGBA8 buffer back to disk in its original format when writable.
 pub fn save_rotated_image(path: &Path, width: u32, height: u32, rgba8: &[u8]) -> Result<(), String> {
     let ext = path
         .extension()

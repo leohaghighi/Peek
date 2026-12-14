@@ -2,6 +2,7 @@ mod psd_decode;
 pub mod raster;
 mod svg;
 pub mod video;
+pub mod wic;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,7 @@ pub struct DecodedImage {
     pub height: u32,
     pub rgba8: Arc<Vec<u8>>,
     pub generation: u64,
+    pub pts_secs: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -61,7 +63,13 @@ impl DecoderPool {
         self.active_generation.load(Ordering::Acquire)
     }
 
-    pub fn request_decode(&self, path: PathBuf, generation: u64, is_prefetch: bool) {
+    pub fn request_decode(
+        &self,
+        path: PathBuf,
+        generation: u64,
+        is_prefetch: bool,
+        custom_ffmpeg: Option<String>,
+    ) {
         if video::is_video_file(&path) {
             return;
         }
@@ -74,7 +82,7 @@ impl DecoderPool {
                 return;
             }
 
-            match decode_file(&path) {
+            match decode_file(&path, custom_ffmpeg.as_deref()) {
                 Ok((width, height, rgba8)) => {
                     let _ = proxy.send_event(AppEvent::ImageDecoded(DecodedImage {
                         path,
@@ -82,6 +90,7 @@ impl DecoderPool {
                         height,
                         rgba8: Arc::new(rgba8),
                         generation,
+                        pts_secs: 0.0,
                     }));
                 }
                 Err(message) => {
@@ -95,14 +104,14 @@ impl DecoderPool {
         });
     }
 
-    /// Decodes a compact thumbnail (max 140x96) on the 2-thread pool so UI stays lag-free.
-    pub fn request_thumbnail(&self, path: PathBuf) {
+    pub fn request_thumbnail(&self, path: PathBuf, custom_ffmpeg: Option<String>) {
         let proxy = self.proxy.clone();
         self.thumb_pool.spawn(move || {
             let decoded = if video::is_video_file(&path) {
-                video::extract_video_thumbnail(&path, 140, 96)
+                video::extract_video_thumbnail(&path, 128, 96, custom_ffmpeg.as_deref())
             } else {
-                decode_file(&path).map(|(w, h, rgba)| downscale_rgba8(w, h, &rgba, 140, 96))
+                decode_file(&path, custom_ffmpeg.as_deref())
+                    .map(|(w, h, rgba)| downscale_rgba8(w, h, &rgba, 128, 96))
             };
 
             if let Ok((tw, th, thumb_rgba)) = decoded {
@@ -117,7 +126,7 @@ impl DecoderPool {
     }
 }
 
-fn decode_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_file(path: &Path, custom_ffmpeg: Option<&str>) -> Result<(u32, u32, Vec<u8>), String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -127,7 +136,11 @@ fn decode_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     match ext.as_str() {
         "svg" => svg::decode_svg(path),
         "psd" => psd_decode::decode_psd(path),
-        _ => raster::decode_raster(path),
+        _ => raster::decode_raster(path)
+            .or_else(|_| wic::decode_with_wic(path))
+            .or_else(|wic_err| {
+                video::decode_image_via_ffmpeg(path, custom_ffmpeg).map_err(|_| wic_err)
+            }),
     }
 }
 

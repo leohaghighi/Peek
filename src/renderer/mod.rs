@@ -20,7 +20,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>) -> Self {
+    pub fn new(window: Arc<Window>, ui_scale: f32) -> Self {
         let size = window.inner_size();
 
         #[cfg(target_os = "windows")]
@@ -82,7 +82,7 @@ impl Renderer {
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
             &window,
-            Some(window.scale_factor() as f32),
+            Some(window.scale_factor() as f32 * ui_scale),
             None,
             None,
         );
@@ -127,14 +127,16 @@ impl Renderer {
         window: &Window,
         viewport: &Viewport,
         gpu_image: Option<&GpuImage>,
-        hud_info: &HudInfo<'_>,
-    ) -> Option<HudAction> {
+        hud_info: &mut HudInfo<'_>,
+    ) -> Vec<HudAction> {
         self.image_pass.update_uniform(&self.queue, viewport);
+        self.egui_ctx
+            .set_pixels_per_point(window.scale_factor() as f32 * hud_info.config.ui_scale);
 
-        let mut hud_action = None;
+        let mut hud_actions = Vec::new();
         let raw_input = self.egui_state.take_egui_input(window);
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            hud_action = draw_hud(ctx, hud_info);
+            hud_actions = draw_hud(ctx, hud_info);
         });
         self.egui_state
             .handle_platform_output(window, full_output.platform_output);
@@ -145,16 +147,16 @@ impl Renderer {
 
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: window.scale_factor() as f32,
+            pixels_per_point: window.scale_factor() as f32 * hud_info.config.ui_scale,
         };
 
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
-                return hud_action;
+                return hud_actions;
             }
-            Err(_) => return hud_action,
+            Err(_) => return hud_actions,
         };
 
         let view = frame
@@ -188,9 +190,9 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0706,
-                            g: 0.0706,
-                            b: 0.0706,
+                            r: 0.1255,
+                            g: 0.1255,
+                            b: 0.1255,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -217,6 +219,6 @@ impl Renderer {
             self.egui_renderer.free_texture(id);
         }
 
-        hud_action
+        hud_actions
     }
 }

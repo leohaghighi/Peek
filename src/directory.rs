@@ -1,16 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use crate::decoder::video::is_video_file;
-use crate::platform::natural_cmp;
+use crate::platform::{natural_cmp, strip_unc_prefix};
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "tga", "ico", "svg", "exr", "hdr",
-    "psd",
+    "psd", "qoi", "pnm", "pbm", "pgm", "ppm", "pam", "ff", "dds", "jxr", "wdp", "hdp", "heic",
+    "heif", "avif", "dng", "cr2", "nef", "arw", "rw2", "orf", "raw",
 ];
 
-pub fn is_supported_media(path: &Path) -> bool {
+pub fn is_supported_media(path: &Path, images_only: bool) -> bool {
     if is_video_file(path) {
-        return true;
+        return !images_only;
     }
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -24,16 +25,16 @@ pub struct DirectoryListing {
     pub current_index: usize,
 }
 
-/// Scans `target_file`'s parent directory, filters supported media,
-/// natural-sorts them, and returns the index of `target_file`.
-pub fn scan_directory(target_file: &Path) -> Option<DirectoryListing> {
-    let parent = target_file.parent()?;
-    let target_canon = std::fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
+pub fn scan_directory(target_file: &Path, images_only: bool) -> Option<DirectoryListing> {
+    let clean_target = strip_unc_prefix(target_file);
+    let parent = clean_target.parent()?;
+    let target_canon =
+        std::fs::canonicalize(&clean_target).unwrap_or_else(|_| clean_target.clone());
 
     let mut files: Vec<PathBuf> = std::fs::read_dir(parent)
         .ok()?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_file() && is_supported_media(path))
+        .filter(|path| path.is_file() && is_supported_media(path, images_only))
         .collect();
 
     files.sort_by(|a, b| {

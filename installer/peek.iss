@@ -2,14 +2,15 @@
 [Setup]
 AppId={{8E3F2A1B-4C5D-4E6F-9A0B-1C2D3E4F5A6B}
 AppName=Peek
-AppVersion=1.1.0
-AppPublisher=Peek
+AppVersion=1.2.0
+AppPublisher=leohaghighi
 DefaultDirName={localappdata}\Programs\Peek
 DefaultGroupName=Peek
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 OutputDir=Output
 OutputBaseFilename=Peek-Setup-x64
+SetupIconFile=..\assets\peek.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -51,6 +52,11 @@ Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; Val
 Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".exr"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".hdr"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".psd"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".jxr"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".heic"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".heif"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".avif"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".dng"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".mp4"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".mkv"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\Applications\peek.exe\SupportedTypes"; ValueType: string; ValueName: ".mov"; ValueData: ""

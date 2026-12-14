@@ -9,7 +9,7 @@ labels: bug
 A clear description of what happened.
 
 **Media format / file details**
-- Format (e.g., PNG, PSD, SVG, EXR, MP4):
+- Format (e.g., PNG, PSD, SVG, JXR, MP4):
 - Approximate resolution / file size:
 
 **Steps to reproduce**

@@ -24,19 +24,53 @@ pub fn is_video_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn find_tool(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.exists() {
+pub fn local_ffmpeg_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|d| PathBuf::from(d).join("Peek").join("ffmpeg"))
+}
+
+pub fn resolve_tool(name: &str, custom_ffmpeg: Option<&str>) -> PathBuf {
+    if let Some(custom) = custom_ffmpeg {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            if name.starts_with("ffmpeg") {
+                return p;
+            }
+            if let Some(dir) = p.parent() {
+                let probe = dir.join(name);
+                if probe.is_file() {
+                    return probe;
+                }
+            }
+        } else if p.is_dir() {
+            let candidate = p.join(name);
+            if candidate.is_file() {
                 return candidate;
             }
         }
     }
+
+    if let Some(dir) = local_ffmpeg_dir() {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
     PathBuf::from(name)
 }
 
-fn configure_hidden(cmd: &mut Command) {
+pub fn configure_hidden(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -45,12 +79,46 @@ fn configure_hidden(cmd: &mut Command) {
     let _ = cmd;
 }
 
-fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    let ffprobe = find_tool(if cfg!(target_os = "windows") {
-        "ffprobe.exe"
-    } else {
-        "ffprobe"
-    });
+pub fn verify_ffmpeg(path: &Path) -> bool {
+    let mut cmd = Command::new(path);
+    configure_hidden(&mut cmd);
+    cmd.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn delete_internal_ffmpeg() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::fs::remove_file(dir.join("ffmpeg.exe"));
+            let _ = std::fs::remove_file(dir.join("ffprobe.exe"));
+        }
+    }
+    if let Some(dir) = local_ffmpeg_dir() {
+        let _ = std::fs::remove_file(dir.join("ffmpeg.exe"));
+        let _ = std::fs::remove_file(dir.join("ffprobe.exe"));
+    }
+}
+
+struct VideoMeta {
+    width: u32,
+    height: u32,
+    fps: f64,
+    duration: f64,
+}
+
+fn probe_video_meta(path: &Path, custom_ffmpeg: Option<&str>) -> Result<VideoMeta, String> {
+    let ffprobe = resolve_tool(
+        if cfg!(target_os = "windows") {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        },
+        custom_ffmpeg,
+    );
 
     let mut cmd = Command::new(&ffprobe);
     configure_hidden(&mut cmd);
@@ -61,14 +129,14 @@ fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height",
+            "stream=width,height,r_frame_rate:format=duration",
             "-of",
-            "csv=p=0:s=x",
+            "default=noprint_wrappers=1",
         ])
         .arg(path)
         .output()
         .map_err(|_| {
-            "Video requires ffmpeg.exe & ffprobe.exe next to peek.exe (or install via Peek Setup)"
+            "Video requires ffmpeg.exe & ffprobe.exe (set in Settings or install via Peek Setup)"
                 .to_string()
         })?;
 
@@ -77,34 +145,72 @@ fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut parts = text.trim().split('x');
-    let w: u32 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or("Invalid video width")?;
-    let h: u32 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or("Invalid video height")?;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 30.0_f64;
+    let mut duration = 0.0_f64;
 
-    Ok((w.max(1), h.max(1)))
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "width" => width = v.trim().parse().unwrap_or(0),
+                "height" => height = v.trim().parse().unwrap_or(0),
+                "r_frame_rate" => {
+                    if let Some((num, den)) = v.trim().split_once('/') {
+                        let n: f64 = num.parse().unwrap_or(30.0);
+                        let d: f64 = den.parse().unwrap_or(1.0);
+                        if d > 0.0 && n > 0.0 {
+                            fps = (n / d).clamp(1.0, 120.0);
+                        }
+                    }
+                }
+                "duration" => duration = v.trim().parse().unwrap_or(0.0),
+                _ => {}
+            }
+        }
+    }
+
+    if width == 0 || height == 0 {
+        return Err("Invalid video dimensions".to_string());
+    }
+
+    Ok(VideoMeta {
+        width,
+        height,
+        fps,
+        duration,
+    })
+}
+
+pub fn decode_image_via_ffmpeg(
+    path: &Path,
+    custom_ffmpeg: Option<&str>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let meta = probe_video_meta(path, custom_ffmpeg)?;
+    extract_video_thumbnail(path, meta.width, meta.height, custom_ffmpeg)
 }
 
 pub fn extract_video_thumbnail(
     path: &Path,
     max_w: u32,
     max_h: u32,
+    custom_ffmpeg: Option<&str>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let (vw, vh) = probe_video_dimensions(path)?;
-    let scale = (max_w as f32 / vw as f32).min(max_h as f32 / vh as f32).min(1.0);
-    let tw = ((vw as f32 * scale).round() as u32).max(1);
-    let th = ((vh as f32 * scale).round() as u32).max(1);
+    let meta = probe_video_meta(path, custom_ffmpeg)?;
+    let scale = (max_w as f32 / meta.width as f32)
+        .min(max_h as f32 / meta.height as f32)
+        .min(1.0);
+    let tw = ((meta.width as f32 * scale).round() as u32).max(1);
+    let th = ((meta.height as f32 * scale).round() as u32).max(1);
 
-    let ffmpeg = find_tool(if cfg!(target_os = "windows") {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    });
+    let ffmpeg = resolve_tool(
+        if cfg!(target_os = "windows") {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        },
+        custom_ffmpeg,
+    );
 
     let mut cmd = Command::new(&ffmpeg);
     configure_hidden(&mut cmd);
@@ -123,17 +229,18 @@ pub fn extract_video_thumbnail(
             "-",
         ])
         .output()
-        .map_err(|e| format!("ffmpeg thumbnail error: {e}"))?;
+        .map_err(|e| format!("ffmpeg error: {e}"))?;
 
     let expected = (tw * th * 4) as usize;
     if output.stdout.len() < expected {
-        return Err("Empty video thumbnail".to_string());
+        return Err("Empty video frame".to_string());
     }
 
     Ok((tw, th, output.stdout[..expected].to_vec()))
 }
 
 pub struct VideoSession {
+    pub duration_secs: f64,
     stop_flag: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     child: Option<Child>,
@@ -142,25 +249,28 @@ pub struct VideoSession {
 impl VideoSession {
     pub fn start(
         path: PathBuf,
+        start_secs: f64,
         generation: u64,
+        custom_ffmpeg: Option<&str>,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Result<Self, String> {
-        let (orig_w, orig_h) = probe_video_dimensions(&path)?;
+        let meta = probe_video_meta(&path, custom_ffmpeg)?;
+        let scale = (1920.0 / meta.width.max(meta.height) as f32).min(1.0);
+        let width = ((meta.width as f32 * scale).round() as u32).max(2) & !1;
+        let height = ((meta.height as f32 * scale).round() as u32).max(2) & !1;
 
-        // Cap live raw pipe at 1920px max edge for smooth 60fps CPU->GPU streaming
-        let scale = (1920.0 / orig_w.max(orig_h) as f32).min(1.0);
-        let width = ((orig_w as f32 * scale).round() as u32).max(2) & !1;
-        let height = ((orig_h as f32 * scale).round() as u32).max(2) & !1;
-
-        let ffmpeg = find_tool(if cfg!(target_os = "windows") {
-            "ffmpeg.exe"
-        } else {
-            "ffmpeg"
-        });
+        let ffmpeg = resolve_tool(
+            if cfg!(target_os = "windows") {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            },
+            custom_ffmpeg,
+        );
 
         let mut cmd = Command::new(&ffmpeg);
         configure_hidden(&mut cmd);
-        cmd.args(["-v", "error", "-re", "-stream_loop", "-1", "-i"])
+        cmd.args(["-v", "error", "-re", "-ss", &format!("{start_secs:.2}"), "-i"])
             .arg(&path)
             .args([
                 "-vf",
@@ -175,7 +285,7 @@ impl VideoSession {
             .stderr(Stdio::null());
 
         let mut child = cmd.spawn().map_err(|_| {
-            "Video requires ffmpeg.exe next to peek.exe (or install via Peek Setup)".to_string()
+            "Video requires ffmpeg.exe (set in Settings or install via Peek Setup)".to_string()
         })?;
 
         let mut stdout = child.stdout.take().ok_or("Failed to capture ffmpeg stdout")?;
@@ -184,10 +294,13 @@ impl VideoSession {
 
         let stop_clone = Arc::clone(&stop_flag);
         let paused_clone = Arc::clone(&paused);
+        let fps = meta.fps;
+        let duration = meta.duration;
 
         std::thread::spawn(move || {
             let frame_len = (width * height * 4) as usize;
             let mut buf = vec![0u8; frame_len];
+            let mut frame_idx: u64 = 0;
 
             while !stop_clone.load(Ordering::Relaxed) {
                 while paused_clone.load(Ordering::Relaxed) {
@@ -205,17 +318,22 @@ impl VideoSession {
                     break;
                 }
 
+                let pts = (start_secs + (frame_idx as f64 / fps)).min(duration.max(0.0));
+                frame_idx += 1;
+
                 let _ = proxy.send_event(AppEvent::VideoFrame(DecodedImage {
                     path: path.clone(),
                     width,
                     height,
                     rgba8: Arc::new(buf.clone()),
                     generation,
+                    pts_secs: pts,
                 }));
             }
         });
 
         Ok(Self {
+            duration_secs: duration,
             stop_flag,
             paused,
             child: Some(child),

@@ -54,7 +54,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(img_tex, img_sampler, in.uv);
-    let bg = vec3<f32>(0.0706, 0.0706, 0.0706);
+    let bg = vec3<f32>(0.1255, 0.1255, 0.1255); // #202020 Windows 11 dark canvas
     let rgb = mix(bg, color.rgb, color.a);
     return vec4<f32>(rgb, 1.0);
 }

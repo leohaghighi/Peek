@@ -1,43 +1,48 @@
 # Peek — Ultra-Fast Native Windows 11 Image & Video Viewer
 
-A lightweight, GPU-accelerated viewer written in pure Rust (`winit` + `wgpu` DX12 + `egui`) designed for instant cold startup (`<50ms`), zero-lag folder browsing, and classic Windows Photo Viewer ergonomics.
+> **Disclaimer:** Microsoft PowerToys already includes a file previewer called **Peek**—**this is not that tool.** This is an independent, lightweight, GPU-accelerated native Windows 11 image and video viewer.
 
-## Supported Formats
-- **Raster (Pure Rust):** PNG, JPEG, WebP, BMP, GIF, TIFF, TGA, ICO
-- **HDR / High Bit Depth (Pure Rust):** EXR, Radiance HDR (with ACES filmic tone mapping)
-- **Vector & Design (Pure Rust):** SVG (`resvg`), Adobe PSD (flattened composite via `psd`)
-- **Video (On-Demand FFmpeg):** MP4, MKV, MOV, WebM, AVI, WMV, M4V *(FFmpeg is only launched when you open a video—0 ms impact on image startup)*
-
-## Controls
-| Input | Action |
-|---|---|
-| **Mouse Wheel** | Smooth zoom centered on cursor (works on videos too!) |
-| **Left-Click Drag** | Pan when zoomed in |
-| **Right-Click** | Context menu (**Open with…**, Copy, Rotate, Fit/100%, Delete) |
-| **Double-Click / Middle-Click / `0` / `1`** | Toggle Fit-to-Window ↔ 100% (1:1 pixel) |
-| **Left / Right Arrow** | Previous / Next file (natural Windows sort) |
-| **`Space`** | Pause / Resume video playback |
-| **`Tab` (or `▲ Strip` button)** | Expand / collapse folder thumbnail carousel |
-| **`Ctrl+L` / `Ctrl+R` (or HUD buttons)** | Rotate 90° left/right & auto-save to disk |
-| **`Ctrl+C`** | Copy current frame/image to clipboard |
-| **`Delete`** | Move file to Windows Recycle Bin |
-| **Drag & Drop** | Open any image or video dropped onto the window |
-| **`Esc`** | Close menu / strip or exit application |
+Peek is built in Rust (`winit` + `wgpu` DX12 + `egui`) for `<50 ms` cold startup, zero-lag folder browsing, and classic Windows Photo Viewer ergonomics.
 
 ---
 
-## How to Upload to GitHub & Install on Windows 11 (No Coding Needed)
+## Features
 
-1. **Create a GitHub repository**
-   - Go to [github.com/new](https://github.com/new), name it `peek`, and click **Create repository**.
-2. **Upload these files**
-   - Unzip the downloaded archive on your PC.
-   - On your new GitHub repository page, click **uploading an existing file**.
-   - Drag the entire contents of the `peek` folder (including `.github`, `installer`, `src`, `Cargo.toml`, `README.md`, etc.) into the upload box and click **Commit changes**.
-3. **Download the Installer (`Peek-Setup-x64.exe`)**
-   - Click the **Actions** tab at the top of your GitHub repository.
-   - Click the latest **Build Windows Installer & Executable** run (wait ~3–4 minutes for the green checkmark).
-   - Scroll to **Artifacts** at the bottom and download **`Peek-Setup-x64`**.
-4. **Install & Update**
-   - Run `Peek-Setup-x64.exe`. It installs `peek.exe` + `ffmpeg.exe` + `ffprobe.exe` and automatically registers **Peek** in Windows 11's **Open with** menu and **Default Apps**.
-   - Whenever you build a new version later, just run the new `Peek-Setup-x64.exe`—it updates your existing installation cleanly.
+- **Universal Image Support:**
+  - **Pure Rust:** PNG, JPEG, WebP, BMP, GIF, TIFF, TGA, ICO, QOI, PNM, DDS, Farbfeld, SVG (`resvg`), Adobe PSD (flattened composite via `psd`), EXR & Radiance HDR (ACES filmic tone mapping), plus automatic EXIF orientation.
+  - **Windows Imaging Component (WIC) Fallback:** Natively decodes **JXR**, **WDP/HDP**, **HEIC/HEIF**, **AVIF**, **DNG/RAW**, and any codec installed in Windows 11—with zero external DLLs.
+- **On-Demand Video Playback:** Plays **MP4, MKV, MOV, WebM, AVI, WMV, M4V** with a live **seek bar**, **Space** to pause/resume, and real-time cursor-centered zoom/pan. FFmpeg is only launched when you open a video (`0 ms` impact on image startup).
+- **Windows 11 Design:** Dark `#202020` title bar, rounded corners, custom vector HUD icons, auto-hiding 2-row toolbar, and a compact, scrollbar-free thumbnail strip scrollable with the mouse wheel.
+- **Built-in Settings & Self-Updater:** Configure UI scale, auto-hide delay, image-only mode, thumbnail cropping, custom FFmpeg path (with automatic cleanup of internal FFmpeg), one-click FFmpeg download, and automatic GitHub release updates (`github.com/leohaghighi/Peek`).
+
+---
+
+## Controls
+
+| Input | Action |
+|---|---|
+| **Mouse Wheel** | Smooth zoom centered on cursor (or scroll thumbnail strip when hovering it) |
+| **Left-Click Drag** | Pan when zoomed in |
+| **Right-Click** | Context menu (**Open with…**, **Locate in Explorer**, Copy, Rotate, **Settings…**, Delete) |
+| **Double-Click / Middle-Click / `0` / `1`** | Toggle Fit-to-Window ↔ 100% (1:1 pixel) |
+| **Left / Right Arrow** | Previous / Next file (Windows natural filename sorting) |
+| **`Space`** | Pause / Resume video |
+| **`Tab` (or Strip button)** | Expand / collapse thumbnail strip (remembered across launches) |
+| **`Ctrl+L` / `Ctrl+R`** | Rotate 90° left/right & auto-save to disk |
+| **`Ctrl+C`** | Copy current image or video frame to clipboard |
+| **`Delete`** | Move file to Windows Recycle Bin |
+| **`Esc`** | Close menu / settings / strip, or exit app |
+
+---
+
+## Installation (No Coding Needed)
+
+1. Download **`Peek-Setup-x64.exe`** from the [Releases](https://github.com/leohaghighi/Peek/releases) page (or from the **Actions** tab artifacts).
+2. Run **`Peek-Setup-x64.exe`**. It installs `peek.exe` + `ffmpeg.exe` + `ffprobe.exe` and registers **Peek** in Windows 11's **Open with** menu and **Default Apps**.
+3. To update later, either click **Check for Updates** inside Peek's **Settings** window or run a newer `Peek-Setup-x64.exe`.
+
+### Building Locally
+Requires [Rust](https://rust-lang.org/tools/install) (with MSVC C++ Build Tools):
+```powershell
+cargo build --release
+```

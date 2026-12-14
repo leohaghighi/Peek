@@ -10,7 +10,6 @@ pub struct CacheEntry {
     pub gpu_image: GpuImage,
 }
 
-/// 3-slot cache (`prev`, `current`, `next`) so arrow-key stepping is instantaneous.
 pub struct ThreeSlotCache {
     pub prev: Option<CacheEntry>,
     pub current: Option<CacheEntry>,

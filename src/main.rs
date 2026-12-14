@@ -2,10 +2,12 @@
 
 mod app;
 mod cache;
+mod config;
 mod decoder;
 mod directory;
 mod platform;
 mod renderer;
+mod updater;
 mod viewport;
 
 use std::path::PathBuf;
