@@ -57,6 +57,8 @@ pub struct App {
 
     thumbnails: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashSet<PathBuf>,
+    pending_ui_scale: f32,
+    last_images_only: bool,
     settings_open: bool,
     settings_status: Option<String>,
     save_tx: Sender<(PathBuf, u32, u32, Arc<Vec<u8>>)>,
@@ -74,6 +76,8 @@ impl App {
     pub fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
         let decoder = DecoderPool::new(proxy.clone());
         let config = AppConfig::load();
+        let pending_ui_scale = config.ui_scale;
+        let last_images_only = config.images_only;
         let (save_tx, save_rx) = mpsc::channel::<(PathBuf, u32, u32, Arc<Vec<u8>>)>();
         let save_proxy = proxy.clone();
         std::thread::spawn(move || {
@@ -105,6 +109,8 @@ impl App {
             toast: None,
             thumbnails: HashMap::new(),
             thumb_requested: HashSet::new(),
+            pending_ui_scale,
+            last_images_only,
             settings_open: false,
             settings_status: None,
             save_tx,
@@ -169,6 +175,7 @@ impl App {
 
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
+        self.update_viewport_inset();
         self.start_current_media(path.clone(), generation, 0.0);
 
         if let Some(window) = &self.window {
@@ -235,6 +242,7 @@ impl App {
 
         let generation = self.decoder.next_generation();
         self.active_generation = generation;
+        self.update_viewport_inset();
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
             self.start_current_media(curr.clone(), generation, 0.0);
             if let Some(window) = &self.window {
@@ -271,6 +279,7 @@ impl App {
             self.cache.step_backward();
         }
 
+        self.update_viewport_inset();
         if let Some(curr) = self.current_path().map(Path::to_path_buf) {
             if is_video_file(&curr) {
                 self.cache.current = None;
@@ -315,12 +324,46 @@ impl App {
         }
     }
 
+    fn update_viewport_inset(&mut self) {
+        let inset_px = if self.config.fit_above_ui {
+            let scale = self
+                .window
+                .as_ref()
+                .map(|w| w.scale_factor() as f32 * self.config.ui_scale)
+                .unwrap_or(self.config.ui_scale);
+            let is_video = self.current_path().is_some_and(is_video_file);
+            let logical_h = if self.config.carousel_open {
+                if is_video { 184.0 } else { 158.0 }
+            } else if is_video {
+                114.0
+            } else {
+                88.0
+            };
+            logical_h * scale
+        } else {
+            0.0
+        };
+        self.viewport.set_bottom_inset(inset_px);
+    }
+
     fn request_carousel_thumbnails(&mut self) {
         if self.files.is_empty() {
             return;
         }
         let start = self.current_index.saturating_sub(6);
         let end = (self.current_index + 6).min(self.files.len() - 1);
+        self.request_thumbnail_range(start, end);
+    }
+
+    fn request_thumbnail_range(&mut self, start: usize, end: usize) {
+        if self.files.is_empty() {
+            return;
+        }
+        let start = start.min(self.files.len() - 1);
+        let end = end.min(self.files.len() - 1);
+        if start > end {
+            return;
+        }
         let custom_ff = self.config.custom_ffmpeg_path.clone();
         for path in &self.files[start..=end] {
             if self.thumbnails.contains_key(path) || !self.thumb_requested.insert(path.clone()) {
@@ -489,6 +532,7 @@ impl App {
     fn toggle_carousel(&mut self) {
         self.config.carousel_open = !self.config.carousel_open;
         self.config.save();
+        self.update_viewport_inset();
         if self.config.carousel_open {
             self.request_carousel_thumbnails();
         }
@@ -507,6 +551,7 @@ impl App {
                 let generation = self.decoder.next_generation();
                 self.active_generation = generation;
                 self.start_current_media(curr, generation, secs);
+                self.video_pts = secs;
                 self.video_initialized_size = true;
             }
         }
@@ -540,6 +585,9 @@ impl App {
                 HudAction::Prev => self.step(false),
                 HudAction::Next => self.step(true),
                 HudAction::SelectIndex(idx) => self.jump_to(idx),
+                HudAction::RequestThumbnailRange(start, end) => {
+                    self.request_thumbnail_range(start, end);
+                }
                 HudAction::ToggleCarousel => self.toggle_carousel(),
                 HudAction::ToggleVideoPause => {
                     self.context_menu_pos = None;
@@ -577,6 +625,7 @@ impl App {
                 }
                 HudAction::OpenSettings => {
                     self.context_menu_pos = None;
+                    self.pending_ui_scale = self.config.ui_scale;
                     self.settings_open = true;
                 }
                 HudAction::CloseSettings => {
@@ -584,7 +633,11 @@ impl App {
                 }
                 HudAction::ConfigChanged => {
                     self.config.save();
-                    self.rescan_directory();
+                    self.update_viewport_inset();
+                    if self.config.images_only != self.last_images_only {
+                        self.last_images_only = self.config.images_only;
+                        self.rescan_directory();
+                    }
                 }
                 HudAction::BrowseFfmpeg => self.browse_custom_ffmpeg(),
                 HudAction::ClearCustomFfmpeg => {
@@ -635,6 +688,7 @@ impl ApplicationHandler<AppEvent> for App {
         self.viewport.set_viewport_size(size.width, size.height);
 
         self.window = Some(window);
+        self.update_viewport_inset();
         self.renderer = Some(renderer);
 
         if let Some(path) = self.initial_path.take() {
@@ -793,6 +847,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
                 }
+                self.update_viewport_inset();
                 self.viewport.set_viewport_size(size.width, size.height);
                 if let Some(w) = &self.window {
                     w.request_redraw();
@@ -988,6 +1043,7 @@ impl ApplicationHandler<AppEvent> for App {
                     files: &self.files,
                     thumbnails: &self.thumbnails,
                     config: &mut self.config,
+                    pending_ui_scale: &mut self.pending_ui_scale,
                     settings_open: self.settings_open,
                     settings_status: self.settings_status.as_deref(),
                     status_message: status.as_deref(),

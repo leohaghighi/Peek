@@ -45,7 +45,7 @@ pub struct DecoderPool {
 impl DecoderPool {
     pub fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
         let thumb_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
+            .num_threads(4)
             .build()
             .expect("Failed to create thumbnail thread pool");
         Self {

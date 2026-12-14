@@ -212,31 +212,33 @@ pub fn extract_video_thumbnail(
         custom_ffmpeg,
     );
 
-    let mut cmd = Command::new(&ffmpeg);
-    configure_hidden(&mut cmd);
-    let output = cmd
-        .args(["-v", "error", "-ss", "0.5", "-i"])
-        .arg(path)
-        .args([
-            "-vframes",
-            "1",
-            "-vf",
-            &format!("scale={tw}:{th}"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ])
-        .output()
-        .map_err(|e| format!("ffmpeg error: {e}"))?;
-
     let expected = (tw * th * 4) as usize;
-    if output.stdout.len() < expected {
-        return Err("Empty video frame".to_string());
+    for ss in ["0.5", "0.0"] {
+        let mut cmd = Command::new(&ffmpeg);
+        configure_hidden(&mut cmd);
+        let output = cmd
+            .args(["-v", "error", "-ss", ss, "-i"])
+            .arg(path)
+            .args([
+                "-vframes",
+                "1",
+                "-vf",
+                &format!("scale={tw}:{th}"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .output()
+            .map_err(|e| format!("ffmpeg error: {e}"))?;
+
+        if output.stdout.len() >= expected {
+            return Ok((tw, th, output.stdout[..expected].to_vec()));
+        }
     }
 
-    Ok((tw, th, output.stdout[..expected].to_vec()))
+    Err("Empty video frame".to_string())
 }
 
 pub struct VideoSession {

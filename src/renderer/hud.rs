@@ -14,6 +14,7 @@ pub enum HudAction {
     Prev,
     Next,
     SelectIndex(usize),
+    RequestThumbnailRange(usize, usize),
     ToggleCarousel,
     ToggleVideoPause,
     SeekVideo(f64),
@@ -60,6 +61,7 @@ pub struct HudInfo<'a> {
     pub files: &'a [PathBuf],
     pub thumbnails: &'a HashMap<PathBuf, egui::TextureHandle>,
     pub config: &'a mut AppConfig,
+    pub pending_ui_scale: &'a mut f32,
     pub settings_open: bool,
     pub settings_status: Option<&'a str>,
     pub status_message: Option<&'a str>,
@@ -126,26 +128,37 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
 
                 ui.horizontal(|ui| {
                     ui.label("UI Size:");
-                    if ui
-                        .add(Slider::new(&mut info.config.ui_scale, 0.85..=1.60).step_by(0.05))
-                        .changed()
+                    let scale_resp = ui.add(
+                        Slider::new(info.pending_ui_scale, 0.85..=1.60).step_by(0.05),
+                    );
+                    if scale_resp.drag_stopped() || (scale_resp.changed() && !scale_resp.dragged())
                     {
+                        info.config.ui_scale = *info.pending_ui_scale;
                         changed = true;
                     }
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Hide UI after (sec):");
-                    if ui
-                        .add(
-                            Slider::new(&mut info.config.hud_hide_delay_secs, 0.5..=15.0)
-                                .step_by(0.5),
-                        )
-                        .changed()
+                    let delay_resp = ui.add(
+                        Slider::new(&mut info.config.hud_hide_delay_secs, 0.5..=15.0)
+                            .step_by(0.5),
+                    );
+                    if delay_resp.drag_stopped() || (delay_resp.changed() && !delay_resp.dragged())
                     {
                         changed = true;
                     }
                 });
+
+                if ui
+                    .checkbox(
+                        &mut info.config.fit_above_ui,
+                        "Fit image to visible area (above UI)",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
 
                 if ui
                     .checkbox(&mut info.config.images_only, "Only show images (skip videos)")
@@ -284,11 +297,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
     }
 
     // Compact, scrollbar-free, mouse-wheel-scrollable thumbnail strip
-    let strip_offset_y = if info.is_video && info.video_duration > 0.0 {
-        -112.0
-    } else {
-        -88.0
-    };
+    let strip_offset_y = if info.is_video { -116.0 } else { -88.0 };
     if info.config.carousel_open && !info.files.is_empty() {
         let max_strip_w = (ctx.screen_rect().width() - 32.0).max(240.0);
         egui::Area::new(egui::Id::new("thumbnail_carousel"))
@@ -313,6 +322,9 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                     }
                                 }
 
+                                let mut req_min: Option<usize> = None;
+                                let mut req_max: Option<usize> = None;
+
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     for (idx, path) in info.files.iter().enumerate() {
@@ -320,6 +332,18 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                         let thumb_size = Vec2::new(64.0, 48.0);
                                         let (rect, resp) =
                                             ui.allocate_exact_size(thumb_size, Sense::click());
+
+                                        let preload_rect = rect.expand2(Vec2::new(300.0, 0.0));
+                                        if ui.is_rect_visible(preload_rect)
+                                            && !info.thumbnails.contains_key(path)
+                                        {
+                                            req_min = Some(req_min.map_or(idx, |m| m.min(idx)));
+                                            req_max = Some(req_max.map_or(idx, |m| m.max(idx)));
+                                        }
+
+                                        if !ui.is_rect_visible(rect) {
+                                            continue;
+                                        }
 
                                         let border_color = if is_selected {
                                             win11_accent
@@ -383,6 +407,10 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                                         }
                                     }
                                 });
+
+                                if let (Some(s), Some(e)) = (req_min, req_max) {
+                                    actions.push(HudAction::RequestThumbnailRange(s, e));
+                                }
                             });
                     });
                 let _ = frame_resp;
@@ -406,6 +434,8 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
         "1 / 1".to_string()
     };
 
+    let hud_width = 380.0_f32;
+
     egui::Area::new(egui::Id::new("bottom_hud"))
         .anchor(Align2::CENTER_BOTTOM, [0.0, -12.0])
         .show(ctx, |ui| {
@@ -415,124 +445,156 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.set_width(hud_width);
+                    ui.spacing_mut().item_spacing.y = 5.0;
 
-                        // Video seek bar
-                        if info.is_video && info.video_duration > 0.0 {
-                            ui.horizontal(|ui| {
-                                let mut pts = info.video_pts;
-                                let dur = info.video_duration;
-                                ui.label(
-                                    RichText::new(format_time(pts))
-                                        .size(11.5)
-                                        .color(Color32::from_gray(200)),
-                                );
-                                let slider = ui.add(
-                                    Slider::new(&mut pts, 0.0..=dur)
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                );
-                                if slider.drag_stopped()
-                                    || (slider.clicked() && !slider.dragged())
-                                {
-                                    actions.push(HudAction::SeekVideo(pts));
-                                }
-                                ui.label(
-                                    RichText::new(format_time(dur))
-                                        .size(11.5)
-                                        .color(Color32::from_gray(160)),
-                                );
-                            });
-                        }
+                    // Video seek bar + Play/Pause button
+                    if info.is_video {
+                        let dur = info.video_duration.max(0.0);
+                        let drag_id = egui::Id::new("video_seek_drag");
+                        let drag_pts: Option<f64> = ctx.data(|d| d.get_temp(drag_id));
+                        let mut pts = drag_pts.unwrap_or(info.video_pts).clamp(0.0, dur.max(0.001));
 
-                        // Row 1: Action Buttons
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-
-                            if icon_btn(ui, VectorIcon::Prev, "Previous (Left Arrow)").clicked() {
-                                actions.push(HudAction::Prev);
-                            }
-                            if icon_btn(ui, VectorIcon::Next, "Next (Right Arrow)").clicked() {
-                                actions.push(HudAction::Next);
-                            }
-                            if icon_btn(
-                                ui,
-                                VectorIcon::Strip,
-                                "Toggle Thumbnail Strip (Tab)",
-                            )
-                            .clicked()
-                            {
-                                actions.push(HudAction::ToggleCarousel);
-                            }
-
-                            ui.separator();
-
-                            if info.is_video {
-                                let icon = if info.is_video_paused {
-                                    VectorIcon::Play
-                                } else {
-                                    VectorIcon::Pause
-                                };
-                                if icon_btn(ui, icon, "Play / Pause (Space)").clicked() {
-                                    actions.push(HudAction::ToggleVideoPause);
-                                }
+                            let play_icon = if info.is_video_paused {
+                                VectorIcon::Play
                             } else {
-                                if icon_btn(
-                                    ui,
-                                    VectorIcon::RotateLeft,
-                                    "Rotate Left & Save (Ctrl+L)",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(HudAction::RotateLeft);
-                                }
-                                if icon_btn(
-                                    ui,
-                                    VectorIcon::RotateRight,
-                                    "Rotate Right & Save (Ctrl+R)",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(HudAction::RotateRight);
-                                }
+                                VectorIcon::Pause
+                            };
+                            if icon_btn(ui, play_icon, "Play / Pause (Space)", true).clicked() {
+                                actions.push(HudAction::ToggleVideoPause);
                             }
 
-                            let zoom_btn_text = if info.is_actual_pixels { "Fit" } else { "1:1" };
-                            let zoom_btn = Button::new(
-                                RichText::new(zoom_btn_text)
-                                    .size(12.0)
-                                    .color(Color32::from_gray(235)),
-                            )
-                            .fill(Color32::from_gray(44))
-                            .min_size(Vec2::new(32.0, 26.0))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui
-                                .add(zoom_btn)
-                                .on_hover_text("Toggle Fit / 100% (0 / 1)")
-                                .clicked()
+                            ui.label(
+                                RichText::new(format_time(pts))
+                                    .size(11.5)
+                                    .color(Color32::from_gray(200)),
+                            );
+
+                            let slider_w = (hud_width - 130.0).max(160.0);
+                            ui.spacing_mut().slider_width = slider_w;
+                            let slider = ui.add_enabled(
+                                dur > 0.0,
+                                Slider::new(&mut pts, 0.0..=dur.max(0.001))
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            );
+
+                            if slider.dragged() {
+                                ctx.data_mut(|d| d.insert_temp(drag_id, pts));
+                            } else if slider.drag_stopped()
+                                || (slider.clicked() && !slider.dragged())
                             {
-                                actions.push(HudAction::ToggleFit);
+                                ctx.data_mut(|d| d.remove::<f64>(drag_id));
+                                actions.push(HudAction::SeekVideo(pts));
+                            } else if drag_pts.is_some() && !slider.is_pointer_button_down_on() {
+                                ctx.data_mut(|d| d.remove::<f64>(drag_id));
                             }
 
-                            if icon_btn(ui, VectorIcon::Copy, "Copy Image (Ctrl+C)").clicked() {
-                                actions.push(HudAction::Copy);
-                            }
-                            if icon_btn(ui, VectorIcon::Trash, "Delete to Recycle Bin (Del)")
-                                .clicked()
-                            {
-                                actions.push(HudAction::Delete);
-                            }
-                            if icon_btn(ui, VectorIcon::Settings, "Settings").clicked() {
-                                actions.push(HudAction::OpenSettings);
-                            }
+                            ui.label(
+                                RichText::new(format_time(dur))
+                                    .size(11.5)
+                                    .color(Color32::from_gray(160)),
+                            );
                         });
+                    }
 
-                        // Row 2: Media Info
-                        let meta = format!(
-                            "{}   •   {}   •   {:.0}%   •   {}",
-                            info.filename, res_text, info.zoom_percent, index_text
+                    // Row 1: Action Buttons (fixed width & centered so positions never shift)
+                    // Total width: 8 * 28 + 32 + 9 (divider) + 9 * 6 (gaps) = 319.0
+                    let btn_row_w = 319.0_f32;
+                    let left_pad = ((hud_width - btn_row_w) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if left_pad > 0.0 {
+                            ui.allocate_exact_size(Vec2::new(left_pad - 6.0, 26.0), Sense::hover());
+                        }
+
+                        if icon_btn(ui, VectorIcon::Prev, "Previous (Left Arrow)", true).clicked() {
+                            actions.push(HudAction::Prev);
+                        }
+                        if icon_btn(ui, VectorIcon::Next, "Next (Right Arrow)", true).clicked() {
+                            actions.push(HudAction::Next);
+                        }
+                        if icon_btn(
+                            ui,
+                            VectorIcon::Strip,
+                            "Toggle Thumbnail Strip (Tab)",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            actions.push(HudAction::ToggleCarousel);
+                        }
+
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover());
+                        let div_x = div_rect.center().x;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(div_x, div_rect.top() + 2.0),
+                                Pos2::new(div_x, div_rect.bottom() - 2.0),
+                            ],
+                            Stroke::new(1.0, win11_border),
                         );
+
+                        if icon_btn(
+                            ui,
+                            VectorIcon::RotateLeft,
+                            "Rotate Left & Save (Ctrl+L)",
+                            !info.is_video,
+                        )
+                        .clicked()
+                        {
+                            actions.push(HudAction::RotateLeft);
+                        }
+                        if icon_btn(
+                            ui,
+                            VectorIcon::RotateRight,
+                            "Rotate Right & Save (Ctrl+R)",
+                            !info.is_video,
+                        )
+                        .clicked()
+                        {
+                            actions.push(HudAction::RotateRight);
+                        }
+
+                        let zoom_btn_text = if info.is_actual_pixels { "Fit" } else { "1:1" };
+                        let zoom_btn = Button::new(
+                            RichText::new(zoom_btn_text)
+                                .size(12.0)
+                                .color(Color32::from_gray(235)),
+                        )
+                        .fill(Color32::from_gray(44))
+                        .min_size(Vec2::new(32.0, 26.0))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui
+                            .add(zoom_btn)
+                            .on_hover_text("Toggle Fit / 100% (0 / 1)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::ToggleFit);
+                        }
+
+                        if icon_btn(ui, VectorIcon::Copy, "Copy Image (Ctrl+C)", true).clicked() {
+                            actions.push(HudAction::Copy);
+                        }
+                        if icon_btn(ui, VectorIcon::Trash, "Delete to Recycle Bin (Del)", true)
+                            .clicked()
+                        {
+                            actions.push(HudAction::Delete);
+                        }
+                        if icon_btn(ui, VectorIcon::Settings, "Settings", true).clicked() {
+                            actions.push(HudAction::OpenSettings);
+                        }
+                    });
+
+                    // Row 2: Media Info (centered, without filename)
+                    let meta = format!(
+                        "{}   •   {:.0}%   •   {}",
+                        res_text, info.zoom_percent, index_text
+                    );
+                    ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new(meta)
                                 .size(12.0)
@@ -552,10 +614,22 @@ fn format_time(secs: f64) -> String {
     format!("{m}:{s:02}")
 }
 
-fn icon_btn(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Response {
+fn icon_btn(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    tooltip: &str,
+    enabled: bool,
+) -> egui::Response {
     let size = Vec2::new(28.0, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let bg = if resp.is_pointer_button_down_on() {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let bg = if !enabled {
+        Color32::from_gray(36)
+    } else if resp.is_pointer_button_down_on() {
         Color32::from_gray(64)
     } else if resp.hovered() {
         Color32::from_gray(54)
@@ -565,7 +639,11 @@ fn icon_btn(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Respons
     ui.painter()
         .rect_filled(rect, CornerRadius::same(6), bg);
 
-    let fg = Color32::from_gray(235);
+    let fg = if enabled {
+        Color32::from_gray(235)
+    } else {
+        Color32::from_gray(100)
+    };
     let stroke = Stroke::new(1.5_f32, fg);
     let c = rect.center();
     let p = ui.painter();
@@ -594,7 +672,6 @@ fn icon_btn(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Respons
             ));
         }
         VectorIcon::Strip => {
-            // 3 small boxes side-by-side
             for dx in [-6.5_f32, 0.0, 6.5] {
                 let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y), Vec2::new(4.5, 6.5));
                 p.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);

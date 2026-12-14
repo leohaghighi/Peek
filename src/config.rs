@@ -7,6 +7,7 @@ pub struct AppConfig {
     pub hud_hide_delay_secs: f32,
     pub images_only: bool,
     pub crop_thumbnails: bool,
+    pub fit_above_ui: bool,
     pub custom_ffmpeg_path: Option<String>,
     pub auto_check_updates: bool,
 }
@@ -19,6 +20,7 @@ impl Default for AppConfig {
             hud_hide_delay_secs: 3.0,
             images_only: false,
             crop_thumbnails: true,
+            fit_above_ui: false,
             custom_ffmpeg_path: None,
             auto_check_updates: true,
         }
@@ -60,6 +62,7 @@ impl AppConfig {
                 }
                 "images_only" => cfg.images_only = v == "true",
                 "crop_thumbnails" => cfg.crop_thumbnails = v == "true",
+                "fit_above_ui" => cfg.fit_above_ui = v == "true",
                 "custom_ffmpeg_path" => {
                     if !v.is_empty() {
                         cfg.custom_ffmpeg_path = Some(v.to_string());
@@ -86,6 +89,7 @@ ui_scale={:.2}
 hud_hide_delay_secs={:.1}
 images_only={}
 crop_thumbnails={}
+fit_above_ui={}
 custom_ffmpeg_path={}
 auto_check_updates={}
 ",
@@ -94,6 +98,7 @@ auto_check_updates={}
             self.hud_hide_delay_secs,
             self.images_only,
             self.crop_thumbnails,
+            self.fit_above_ui,
             custom,
             self.auto_check_updates,
         );

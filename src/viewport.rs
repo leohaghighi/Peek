@@ -12,6 +12,7 @@ pub struct Viewport {
     pub mode: ZoomMode,
     pub viewport_size: [f32; 2],
     pub image_size: [f32; 2],
+    pub bottom_inset_px: f32,
 }
 
 impl Viewport {
@@ -22,6 +23,25 @@ impl Viewport {
             mode: ZoomMode::Fit,
             viewport_size: [1280.0, 800.0],
             image_size: [1.0, 1.0],
+            bottom_inset_px: 0.0,
+        }
+    }
+
+    #[inline]
+    fn visible_height(&self) -> f32 {
+        (self.viewport_size[1] - self.bottom_inset_px).max(1.0)
+    }
+
+    pub fn set_bottom_inset(&mut self, inset_px: f32) {
+        let inset = inset_px.max(0.0);
+        if (self.bottom_inset_px - inset).abs() < 0.5 {
+            return;
+        }
+        self.bottom_inset_px = inset;
+        if self.mode == ZoomMode::Fit {
+            self.fit_to_window();
+        } else {
+            self.clamp_pan();
         }
     }
 
@@ -41,14 +61,14 @@ impl Viewport {
 
     pub fn fit_zoom(&self) -> f32 {
         let zx = self.viewport_size[0] / self.image_size[0];
-        let zy = self.viewport_size[1] / self.image_size[1];
+        let zy = self.visible_height() / self.image_size[1];
         zx.min(zy).max(0.01)
     }
 
     pub fn fit_to_window(&mut self) {
         self.mode = ZoomMode::Fit;
         self.zoom = self.fit_zoom();
-        self.pan = [0.0, 0.0];
+        self.pan = [0.0, -self.bottom_inset_px * 0.5];
     }
 
     pub fn toggle_fit_or_actual(&mut self) {
@@ -57,7 +77,7 @@ impl Viewport {
         } else {
             self.mode = ZoomMode::ActualPixels;
             self.zoom = 1.0;
-            self.pan = [0.0, 0.0];
+            self.pan = [0.0, -self.bottom_inset_px * 0.5];
             self.clamp_pan();
         }
     }
@@ -85,7 +105,7 @@ impl Viewport {
         let scaled_w = self.image_size[0] * self.zoom;
         let scaled_h = self.image_size[1] * self.zoom;
 
-        if scaled_w <= self.viewport_size[0] && scaled_h <= self.viewport_size[1] {
+        if scaled_w <= self.viewport_size[0] && scaled_h <= self.visible_height() {
             return;
         }
 
@@ -99,9 +119,15 @@ impl Viewport {
         let scaled_h = self.image_size[1] * self.zoom;
 
         let max_x = ((scaled_w - self.viewport_size[0]) * 0.5).max(0.0);
-        let max_y = ((scaled_h - self.viewport_size[1]) * 0.5).max(0.0);
-
         self.pan[0] = self.pan[0].clamp(-max_x, max_x);
-        self.pan[1] = self.pan[1].clamp(-max_y, max_y);
+
+        let vis_h = self.visible_height();
+        if scaled_h <= vis_h {
+            self.pan[1] = -self.bottom_inset_px * 0.5;
+        } else {
+            let max_y = (scaled_h - self.viewport_size[1]) * 0.5;
+            let min_y = (self.viewport_size[1] - scaled_h) * 0.5 - self.bottom_inset_px;
+            self.pan[1] = self.pan[1].clamp(min_y.min(max_y), min_y.max(max_y));
+        }
     }
 }
