@@ -16,6 +16,25 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version from Git tag
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = (git describe --tags --abbrev=0 --match "v*" 2>$null)
+          }
+          if ($tag) {
+            $ver = $tag.Trim().TrimStart('v')
+          } else {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          Write-Host "Resolved Peek version: $ver"
+          "PEEK_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -43,7 +62,7 @@ jobs:
           if (-Not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          & $iscc installer\peek.iss
+          & $iscc "/DMyAppVersion=$env:PEEK_VERSION" installer\peek.iss
 
       - name: Upload Peek-Setup-x64.exe (Installer)
         uses: actions/upload-artifact@v4

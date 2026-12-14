@@ -33,6 +33,7 @@ pub enum AppEvent {
     DirectoryScanned(DirectoryListing),
     Toast(String),
     SettingsStatus(String),
+    ApplyUpdateAndRestart,
 }
 
 pub struct App {
@@ -820,6 +821,10 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            }
+            AppEvent::ApplyUpdateAndRestart => {
+                self.stop_video();
+                std::process::exit(0);
             }
         }
     }

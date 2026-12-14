@@ -1,13 +1,16 @@
 use std::io::{Cursor, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::AppEvent;
-use crate::decoder::video::local_ffmpeg_dir;
+use crate::decoder::video::{configure_hidden, local_ffmpeg_dir};
+use crate::platform::strip_unc_prefix;
 
 static FFMPEG_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
 
 fn download_stream_with_progress<R: Read, W: Write>(
     mut reader: R,
@@ -58,6 +61,7 @@ fn download_stream_with_progress<R: Read, W: Write>(
         }
     }
 
+    writer.flush().map_err(|e| format!("Flush error: {e}"))?;
     Ok(())
 }
 
@@ -184,8 +188,133 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".peek_write_test_{}", std::process::id()));
+    if std::fs::File::create(&probe).is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn validate_pe_binary(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 100_000 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && &magic == b"MZ"
+}
+
+fn launch_exe_replacement(new_exe: &Path, proxy: &EventLoopProxy<AppEvent>) {
+    let Ok(raw_exe) = std::env::current_exe() else {
+        let _ = proxy.send_event(AppEvent::SettingsStatus(
+            "Cannot locate current peek.exe path".to_string(),
+        ));
+        return;
+    };
+    let current_exe = strip_unc_prefix(&raw_exe);
+    let Some(exe_dir) = current_exe.parent() else {
+        return;
+    };
+
+    let src = strip_unc_prefix(new_exe);
+    let script_path = std::env::temp_dir().join("peek_apply_update.cmd");
+    let script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"SRC={}\"\r\n\
+         set \"DST={}\"\r\n\
+         set /a tries=0\r\n\
+         :waitloop\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         move /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n\
+         if not errorlevel 1 goto launch\r\n\
+         set /a tries+=1\r\n\
+         if %tries% lss 25 goto waitloop\r\n\
+         exit /b 1\r\n\
+         :launch\r\n\
+         start \"\" explorer.exe \"%DST%\"\r\n\
+         del \"%~f0\"\r\n",
+        src.display(),
+        current_exe.display()
+    );
+
+    if let Err(e) = std::fs::write(&script_path, script) {
+        let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
+            "Failed to prepare update script: {e}"
+        )));
+        return;
+    }
+
+    if is_dir_writable(exe_dir) {
+        let mut cmd = Command::new("cmd.exe");
+        configure_hidden(&mut cmd);
+        cmd.arg("/C")
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(_) => {
+                let _ = proxy.send_event(AppEvent::ApplyUpdateAndRestart);
+            }
+            Err(e) => {
+                let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
+                    "Failed to launch updater: {e}"
+                )));
+            }
+        }
+    } else {
+        let _ = proxy.send_event(AppEvent::SettingsStatus(
+            "Requesting administrator permission to update…".to_string(),
+        ));
+        let escaped_script = script_path.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c \"\"{escaped_script}\"\"' -Verb RunAs -WindowStyle Hidden"
+        );
+        let mut cmd = Command::new("powershell.exe");
+        configure_hidden(&mut cmd);
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.status() {
+            Ok(st) if st.success() => {
+                let _ = proxy.send_event(AppEvent::ApplyUpdateAndRestart);
+            }
+            _ => {
+                let _ = proxy.send_event(AppEvent::SettingsStatus(
+                    "Update cancelled (admin permission required).".to_string(),
+                ));
+            }
+        }
+    }
+}
+
 pub fn check_github_updates_async(proxy: EventLoopProxy<AppEvent>, silent_if_latest: bool) {
+    if UPDATE_CHECKING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
     std::thread::spawn(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                UPDATE_CHECKING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = Guard;
+
         if !silent_if_latest {
             let _ = proxy.send_event(AppEvent::SettingsStatus(
                 "Checking GitHub for updates…".to_string(),
@@ -209,12 +338,17 @@ pub fn check_github_updates_async(proxy: EventLoopProxy<AppEvent>, silent_if_lat
         };
 
         let Ok(json): Result<serde_json::Value, _> = resp.into_body().read_json() else {
+            if !silent_if_latest {
+                let _ = proxy.send_event(AppEvent::SettingsStatus(
+                    "Invalid response from GitHub".to_string(),
+                ));
+            }
             return;
         };
 
         let tag = json["tag_name"].as_str().unwrap_or("");
         let latest = tag.trim_start_matches('v');
-        let current = env!("CARGO_PKG_VERSION");
+        let current = env!("PEEK_VERSION");
 
         if latest.is_empty() || !is_newer_version(latest, current) {
             if !silent_if_latest {
@@ -225,22 +359,30 @@ pub fn check_github_updates_async(proxy: EventLoopProxy<AppEvent>, silent_if_lat
             return;
         }
 
-        let setup_url = json["assets"]
-            .as_array()
-            .and_then(|arr| {
-                arr.iter().find_map(|a| {
-                    let name = a["name"].as_str().unwrap_or("");
-                    if name.eq_ignore_ascii_case("Peek-Setup-x64.exe") {
-                        a["browser_download_url"].as_str().map(str::to_string)
-                    } else {
-                        None
-                    }
-                })
-            });
-
-        let Some(dl_url) = setup_url else {
+        if silent_if_latest {
+            let _ = proxy.send_event(AppEvent::Toast(format!(
+                "Peek v{latest} is available (Settings → Check GitHub Updates)"
+            )));
             let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
-                "Update v{latest} found on GitHub (no installer asset)"
+                "Update v{latest} available — click Check GitHub Updates to install"
+            )));
+            return;
+        }
+
+        let exe_url = json["assets"].as_array().and_then(|arr| {
+            arr.iter().find_map(|a| {
+                let name = a["name"].as_str().unwrap_or("");
+                if name.eq_ignore_ascii_case("peek.exe") {
+                    a["browser_download_url"].as_str().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        });
+
+        let Some(dl_url) = exe_url else {
+            let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
+                "Update v{latest} found on GitHub (no peek.exe asset)"
             )));
             return;
         };
@@ -249,35 +391,54 @@ pub fn check_github_updates_async(proxy: EventLoopProxy<AppEvent>, silent_if_lat
             "Downloading Peek v{latest}… 0%"
         )));
 
-        if let Ok(dl_resp) = ureq::get(&dl_url).call() {
-            let total_bytes = dl_resp
-                .headers()
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            let installer_path = std::env::temp_dir().join("Peek-Setup-x64.exe");
-            if let Ok(out) = std::fs::File::create(&installer_path) {
-                let label = format!("Downloading Peek v{latest}…");
-                if download_stream_with_progress(
-                    dl_resp.into_body().into_reader(),
-                    out,
-                    total_bytes,
-                    &label,
-                    &proxy,
-                )
-                .is_ok()
-                {
-                    let _ = std::process::Command::new(&installer_path).spawn();
-                    let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
-                        "Launching installer for v{latest}…"
-                    )));
-                    return;
-                }
+        let dl_resp = match ureq::get(&dl_url).header("User-Agent", "Peek-Updater").call() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
+                    "Failed to download update: {e}"
+                )));
+                return;
             }
+        };
+
+        let total_bytes = dl_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let temp_exe = std::env::temp_dir().join("peek_update.exe");
+        let out = match std::fs::File::create(&temp_exe) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = proxy.send_event(AppEvent::SettingsStatus(format!(
+                    "Cannot create temp update file: {e}"
+                )));
+                return;
+            }
+        };
+
+        let label = format!("Downloading Peek v{latest}…");
+        if let Err(msg) = download_stream_with_progress(
+            dl_resp.into_body().into_reader(),
+            out,
+            total_bytes,
+            &label,
+            &proxy,
+        ) {
+            let _ = std::fs::remove_file(&temp_exe);
+            let _ = proxy.send_event(AppEvent::SettingsStatus(msg));
+            return;
         }
 
-        let _ = proxy.send_event(AppEvent::SettingsStatus(
-            "Failed to download update installer".to_string(),
-        ));
+        if !validate_pe_binary(&temp_exe) {
+            let _ = std::fs::remove_file(&temp_exe);
+            let _ = proxy.send_event(AppEvent::SettingsStatus(
+                "Downloaded update binary was invalid".to_string(),
+            ));
+            return;
+        }
+
+        launch_exe_replacement(&temp_exe, &proxy);
     });
 }

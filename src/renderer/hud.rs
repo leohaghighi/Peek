@@ -214,7 +214,7 @@ pub fn draw_hud(ctx: &egui::Context, info: &mut HudInfo<'_>) -> Vec<HudAction> {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(format!("Version v{}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("Version v{}", env!("PEEK_VERSION")));
                     if ui.button("Check GitHub Updates").clicked() {
                         actions.push(HudAction::CheckUpdates);
                     }
